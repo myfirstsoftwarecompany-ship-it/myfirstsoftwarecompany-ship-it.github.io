@@ -197,3 +197,17 @@ main { flex: 1; width: 100%; max-width: 760px; margin: 0 auto; padding: 14px 14p
 @keyframes ping { from { transform: scale(1); opacity: .9; } to { transform: scale(1.65); opacity: 0; } }
 .track.hl { animation: hl 2.4s ease-out 2; }
 @keyframes hl { 0%, 30% { background: rgba(249,168,37,.28); } 100% { background: transparent; } }
+
+/* v6: lyrics + about */
+.lyr { width: 34px; height: 34px; flex: none; display: grid; place-items: center; color: var(--muted); border-radius: 10px; }
+.lyr:active { background: var(--panel2); }
+.lyr svg { width: 19px; height: 19px; }
+.lyrics { white-space: pre-line; font-size: 16px; line-height: 1.6; }
+.about { margin: 18px 2px 8px; }
+.about .meta { color: var(--muted); font-size: 13px; margin-top: 3px; line-height: 1.45; }
+.about .ml { color: var(--text); opacity: .75; }
+.about .ah { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; margin-bottom: 6px; }
+.about .ah2 { font-size: 12px; color: var(--text); opacity: .75; font-weight: 600; margin-top: 12px; }
+.about a { color: var(--accent); }
+.sheet a { color: var(--accent); }
+.sheet .lyrics ~ .muted.small, .sheet .lyrics ~ .muted { text-align: left; }

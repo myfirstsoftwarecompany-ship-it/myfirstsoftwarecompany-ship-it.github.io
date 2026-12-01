@@ -1,7 +1,7 @@
 /* Album Reviews - phone app. Talks to the Google Sheet through its Apps Script web app. */
 'use strict';
 
-const APP_VERSION = '5.1.0';
+const APP_VERSION = '6.0.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sortKey = s => s.toLowerCase().replace(/^the\s+/, '');
@@ -105,7 +105,7 @@ const S = {
   queue: LS.get('queue', []), history: LS.get('history', []),
   folder: LS.get('folder', 'All'), sort: LS.get('sort', 'az'), q: '',
   online: navigator.onLine, flushing: false, loading: false, lastError: '',
-  nextPick: null, bandLimit: 120, taste: LS.get('taste', 'decade'), tasteAll: false
+  nextPick: null, bandLimit: 120, credits: {}, lyrics: {}, taste: LS.get('taste', 'decade'), tasteAll: false
 };
 
 function index() {
@@ -551,7 +551,9 @@ function renderAlbum(v) {
     <div id="done">${a.n && a.rated === a.n ? doneCard(a) : ''}</div>
     <div class="card notes"><h2>Your notes</h2>
       <textarea id="note" rows="3" placeholder="Standout tracks, pressing quality, where you bought it…">${esc(a.note || '')}</textarea>
-      <div class="muted small" id="noteState">Saved to the Notes column in your sheet.</div></div>`;
+      <div class="muted small" id="noteState">Saved to the Notes column in your sheet.</div></div>
+    <div class="about" id="about">${S.credits[a.id] ? aboutHtml(S.credits[a.id]) : '<div class="meta">About this record: loading from Discogs\u2026</div>'}</div>`;
+  if (!S.credits[a.id]) loadCredits(a);
   const ta = $('#note');
   let nt;
   const saveNote = () => { clearTimeout(nt); queueNote(a, ta.value.trim()); $('#noteState').textContent = navigator.onLine ? 'Saved to the Notes column in your sheet.' : 'Saved on this phone. Syncs when you\u2019re online.'; };
@@ -572,6 +574,7 @@ function trackRow(t, i) {
   const cls = t.score === '' ? '' : (t.score === 0 ? 'r0' : t.score === 0.5 ? 'r5' : 'r1') + ' scored';
   const on = x => t.score !== '' && t.score === x ? ' on' : '';
   return `<div class="track ${cls}" data-i="${i}"><span class="pos">${esc(t.pos)}</span><span class="tt">${esc(t.title)}</span>
+    <button class="lyr" data-lyr="${i}" aria-label="Lyrics for ${esc(t.title)}" title="Lyrics"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 10h16M4 14h10M4 18h7"/><path d="M18 13v6.2a1.8 1.8 0 11-1.6-1.8"/></svg></button>
     <span class="seg">${[0, 0.5, 1].map((v, k) => `<button class="s${['0', '5', '1'][k]}${on(v)}" data-v="${v}" aria-label="${thumbName(v)}" aria-pressed="${t.score === v}">${thumb(v)}</button>`).join('')}</span></div>`;
 }
 async function loadTracks(a) {
@@ -802,6 +805,87 @@ function wrap(g, text, x, y, max, lh, maxLines) {
   return lines;
 }
 
+/* ================================================================ about this record (Discogs credits) */
+
+const PRODUCTION = /engineer|produc|mix|master|record|lacquer|cut by|remaster|programm|edit|a&r|executive|technician|tape op|assistant/i;
+const ARTWORK = /design|art|photo|layout|illustrat|painting|graphics|liner|sleeve|cover|lettering|typography/i;
+const WRITING = /written|lyrics by|music by|composed|songwriter|arranged|words by/i;
+const BUSINESS = /management|booking|legal|marketing|coordinator|manager|other|thanks|copyright|publicity|promotion/i;
+const COMPANY_ORDER = ['Recorded At', 'Mixed At', 'Mastered At', 'Lacquer Cut At', 'Engineered At', 'Produced At', 'Overdubbed At', 'Pressed By', 'Manufactured By', 'Distributed By'];
+
+async function loadCredits(a) {
+  if (!navigator.onLine) { const el = $('#about'); if (el) el.innerHTML = '<div class="meta">About this record: available when you\u2019re online.</div>'; return; }
+  try {
+    const r = await API.get('credits', { id: a.id });
+    S.credits[a.id] = r.credits;
+    IDB.set('credits', S.credits).catch(() => {});
+    if (route.album === a.row) { const el = $('#about'); if (el) el.innerHTML = aboutHtml(r.credits); }
+  } catch (e) {
+    if (route.album === a.row) { const el = $('#about'); if (el) el.innerHTML = `<div class="meta">About this record: ${esc(e.message)}</div>`; }
+  }
+}
+
+function aboutHtml(c) {
+  const line = (label, text) => text ? `<div class="meta"><span class="ml">${esc(label)}</span> ${esc(text)}</div>` : '';
+  const out = ['<div class="ah">About this record</div>'];
+  out.push(line('Released', [c.released, c.country].filter(Boolean).join(' \u00b7 ')));
+  if (c.labels && c.labels.length) out.push(line(c.labels.length > 1 ? 'Labels' : 'Label', c.labels.join(', ')));
+  // studios and companies, grouped by what they did
+  const byType = {};
+  (c.companies || []).forEach(x => { (byType[x.type] = byType[x.type] || []).includes(x.name) || byType[x.type].push(x.name); });
+  const types = Object.keys(byType).sort((x, y) => {
+    const i = COMPANY_ORDER.indexOf(x), j = COMPANY_ORDER.indexOf(y);
+    return (i < 0 ? 99 : i) - (j < 0 ? 99 : j) || x.localeCompare(y);
+  });
+  types.forEach(t => out.push(line(t, byType[t].join(', '))));
+  // people: musicians first, then production, writing, artwork, other
+  const groups = { Musicians: [], Production: [], Songwriting: [], Artwork: [], Other: [] };
+  (c.credits || []).forEach(p => {
+    const bucket = {};
+    p.roles.forEach(r => {
+      const g = PRODUCTION.test(r.role) ? 'Production' : WRITING.test(r.role) ? 'Songwriting' : ARTWORK.test(r.role) ? 'Artwork' : BUSINESS.test(r.role) ? 'Other' : 'Musicians';
+      (bucket[g] = bucket[g] || []).push(r.role + (r.tracks ? ` (${r.tracks})` : ''));
+    });
+    Object.keys(bucket).forEach(g => groups[g].push(`${p.name} \u2013 ${bucket[g].join(', ')}`));
+  });
+  Object.keys(groups).forEach(g => {
+    if (!groups[g].length) return;
+    out.push(`<div class="ah2">${g}</div>` + groups[g].map(x => `<div class="meta">${esc(x)}</div>`).join(''));
+  });
+  if (c.notes) out.push(`<div class="ah2">Release notes</div><div class="meta" style="white-space:pre-line">${esc(c.notes)}</div>`);
+  if (out.length === 1) out.push('<div class="meta">Discogs has no credits for this release yet.</div>');
+  if (c.url) out.push(`<div class="meta" style="margin-top:8px"><a href="${esc(c.url)}" target="_blank" rel="noopener">View on Discogs</a></div>`);
+  return out.join('');
+}
+
+/* ================================================================ lyrics (licensed, via Musixmatch) */
+
+async function openLyrics(a, i) {
+  const t = (S.tracks[a.id] || [])[i]; if (!t) return;
+  const head = `<div class="lt" style="text-align:left;margin:0 0 2px">${esc(t.title)}</div>
+    <div class="muted small" style="text-align:left;margin-bottom:12px">${esc(a.bands.join(' / '))} \u00b7 ${esc(a.title)}</div>`;
+  const foot = `<div class="row" style="gap:8px;margin-top:16px"><button class="btn grow" data-l-close>Close</button></div>`;
+  const search = `https://www.musixmatch.com/search?query=${encodeURIComponent(a.bands[0] + ' ' + t.title)}`;
+  listenUI(head + '<div class="spinner" style="margin:24px auto"></div>' + foot);
+  const key = a.id + ':' + t.title;
+  try {
+    if (!navigator.onLine && !S.lyrics[key]) throw new Error('Lyrics need an internet connection.');
+    const r = S.lyrics[key] || await API.get('lyrics', { artists: a.bands.join('|'), title: t.title });
+    S.lyrics[key] = r;
+    let body;
+    if (!r.found) body = `<p class="muted">No lyrics found for this track.</p><a class="btn" href="${search}" target="_blank" rel="noopener">Search on Musixmatch</a>`;
+    else if (r.instrumental) body = '<p class="muted">This track is an instrumental.</p>';
+    else body = `<div class="lyrics">${esc(r.body)}</div>
+      ${r.copyright ? `<div class="muted small" style="margin-top:12px;white-space:pre-line">${esc(r.copyright)}</div>` : ''}
+      <div class="muted small" style="margin-top:8px">Lyrics licensed &amp; provided by Musixmatch.
+      <a href="${esc(r.backlink || search)}" target="_blank" rel="noopener">Full lyrics on Musixmatch</a></div>
+      ${r.pixel ? `<img src="${esc(r.pixel)}" alt="" width="1" height="1" style="position:absolute;opacity:0" referrerpolicy="no-referrer">` : ''}`;
+    if (!$('#listen').hidden) listenUI(head + body + foot);
+  } catch (e) {
+    if (!$('#listen').hidden) listenUI(head + `<p class="muted">${esc(e.message)}</p>` + foot);
+  }
+}
+
 /* ================================================================ what's playing? (song recognition) */
 
 const LISTEN_SECONDS = 8;
@@ -926,6 +1010,8 @@ function resultCard(kind, msg) {
 /* ================================================================ clicks shared across screens */
 
 $('#view').addEventListener('click', e => {
+  const ly = e.target.closest('[data-lyr]');
+  if (ly) { openLyrics(S.byRow.get(route.album), Number(ly.dataset.lyr)); return; }
   const seg = e.target.closest('.seg button');
   if (seg) {
     const a = S.byRow.get(route.album), row = seg.closest('.track'), i = Number(row.dataset.i);
@@ -986,6 +1072,7 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
   status();
   render();
   if (!API.conn()) return;
+  try { S.credits = (await IDB.get('credits')) || {}; } catch (e) {}
   try {
     const snap = await IDB.get('snapshot');
     if (snap && snap.albums) { load(snap); render(); }
