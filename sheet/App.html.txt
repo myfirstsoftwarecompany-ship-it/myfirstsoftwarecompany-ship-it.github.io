@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html>
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<style>
+  :root {
+    --bg: #121417; --panel: #1b1e23; --panel2: #23272e; --line: #2e333b;
+    --text: #eceff3; --muted: #8b93a1; --accent: #f9a825;
+    --red: #e53935; --yellow: #fdd835; --green: #43a047;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  .app { display: grid; grid-template-rows: auto 1fr; grid-template-columns: minmax(0, 1fr); height: 100vh; }
+
+  /* top bar */
+  header { display: flex; gap: 12px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, #1d2026, #16181c); flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; letter-spacing: .2px; margin-right: 6px; }
+  .disc { width: 26px; height: 26px; border-radius: 50%;
+    background: radial-gradient(circle, var(--accent) 0 18%, #111 19% 22%, #2a2a2a 23% 100%); box-shadow: 0 0 0 1px #000; }
+  .chips { display: flex; gap: 6px; overflow-x: auto; flex: 1; scrollbar-width: none; }
+  .chips::-webkit-scrollbar { display: none; }
+  .chip { border: 1px solid var(--line); background: var(--panel); padding: 6px 12px; border-radius: 999px; white-space: nowrap;
+    color: var(--muted); transition: all .15s; }
+  .chip:hover { color: var(--text); }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: #111; font-weight: 600; }
+  .chip small { opacity: .7; margin-left: 4px; }
+
+  /* columns */
+  main { display: grid; grid-template-columns: 290px minmax(0, 1fr) 440px; min-height: 0; }
+  section { min-height: 0; overflow: auto; }
+  .bands { border-right: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; }
+  .tools { position: sticky; top: 0; z-index: 2; background: var(--panel); padding: 12px; display: flex; gap: 8px;
+    border-bottom: 1px solid var(--line); }
+  .tools input, .tools select { background: var(--panel2); border: 1px solid var(--line); color: var(--text);
+    border-radius: 10px; padding: 8px 10px; font: inherit; }
+  .tools input { flex: 1; min-width: 0; }
+  .band { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid #22262c; cursor: pointer; }
+  .band:hover { background: var(--panel2); }
+  .band.on { background: #2a2f37; box-shadow: inset 3px 0 0 var(--accent); }
+  .band .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .band .sub { color: var(--muted); font-size: 12px; }
+  .pill { min-width: 48px; text-align: center; border-radius: 999px; padding: 3px 8px; font-weight: 700; font-size: 12px; color: #111; }
+  .pill.none { background: var(--panel2); color: var(--muted); font-weight: 500; }
+
+  .albums { padding: 20px 24px; }
+  .bandhead { display: flex; align-items: center; gap: 18px; margin-bottom: 18px; }
+  .bandhead h1 { margin: 0; font-size: 26px; line-height: 1.15; }
+  .bandhead .meta { color: var(--muted); margin-top: 4px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 16px; }
+  .card { min-width: 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; cursor: pointer;
+    transition: transform .12s, border-color .12s; text-align: left; padding: 0; }
+  .card:hover { transform: translateY(-2px); border-color: #444b55; }
+  .card.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .cover { aspect-ratio: 1; width: 100%; background: #0d0f12 center/cover no-repeat; position: relative; display: grid; place-items: center; }
+  .cover .ph { width: 62%; aspect-ratio: 1; border-radius: 50%;
+    background: radial-gradient(circle, #555 0 9%, #111 10% 13%, #1d1d1d 14% 100%); box-shadow: 0 0 0 1px #000; }
+  .cover .badge { position: absolute; top: 8px; left: 8px; background: rgba(0,0,0,.7); padding: 2px 8px; border-radius: 999px; font-size: 11px; }
+  .cover .pct { position: absolute; bottom: 8px; right: 8px; }
+  .card .info { padding: 10px 12px 12px; }
+  .card .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .card .y { color: var(--muted); font-size: 12px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar { height: 5px; background: var(--panel2); border-radius: 999px; margin-top: 8px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; border-radius: 999px; }
+
+  /* ring gauge */
+  .ring { --p: 0; --c: #555; width: 76px; height: 76px; border-radius: 50%; flex: none; display: grid; place-items: center;
+    background: conic-gradient(var(--c) calc(var(--p) * 1%), var(--panel2) 0); }
+  .ring > div { width: 60px; height: 60px; border-radius: 50%; background: var(--bg); display: grid; place-items: center;
+    font-weight: 800; font-size: 18px; }
+  .ring.big { width: 112px; height: 112px; } .ring.big > div { width: 90px; height: 90px; font-size: 26px; background: var(--panel); }
+
+  /* album detail */
+  .detail { border-left: 1px solid var(--line); background: var(--panel); }
+  .dhead { position: sticky; top: 0; z-index: 2; background: var(--panel); padding: 18px 20px 14px; border-bottom: 1px solid var(--line); }
+  .drow { display: flex; gap: 16px; align-items: center; }
+  .dcover { width: 112px; height: 112px; border-radius: 10px; background: #0d0f12 center/cover no-repeat; flex: none; display: grid; place-items: center; }
+  .dhead h2 { margin: 0; font-size: 19px; line-height: 1.2; }
+  .dhead .meta { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+  .progress { margin-top: 12px; color: var(--muted); font-size: 12.5px; display: flex; justify-content: space-between; }
+  .tracks { padding: 8px 12px 30px; }
+  .track { display: flex; align-items: center; gap: 10px; padding: 9px 8px; border-radius: 10px; }
+  .track:nth-child(odd) { background: #1f2329; }
+  .track .pos { width: 34px; color: var(--muted); font-size: 12px; text-align: right; flex: none; }
+  .track .tt { flex: 1; min-width: 0; }
+  .seg { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; flex: none; }
+  .seg button { border: 0; background: transparent; width: 46px; height: 34px; display: grid; place-items: center; opacity: .55; transition: background .12s, opacity .12s; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button:hover { opacity: 1; }
+  .track.scored .seg button { opacity: .22; }
+  .seg button.on, .track.scored .seg button.on { opacity: 1; }
+  .seg button.s0.on { background: rgba(229,57,53,.22); }
+  .seg button.s5.on { background: rgba(253,216,53,.18); }
+  .seg button.s1.on { background: rgba(67,160,71,.24); }
+  .th { width: 20px; height: 20px; fill: currentColor; }
+  .th.up { transform: scaleX(-1); } .th.dn { transform: rotate(180deg); } .th.sd { transform: rotate(-90deg); }
+  .legend .th { width: 14px; height: 14px; vertical-align: -2px; }
+  .track.r0 { box-shadow: inset 3px 0 0 var(--red); }
+  .track.r5 { box-shadow: inset 3px 0 0 var(--yellow); }
+  .track.r1 { box-shadow: inset 3px 0 0 var(--green); }
+
+  .empty { color: var(--muted); padding: 40px 20px; text-align: center; }
+  .spinner { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%;
+    animation: spin 0.8s linear infinite; margin: 0 auto 12px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #333a44; padding: 10px 16px;
+    border-radius: 10px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 9; }
+  .toast.show { opacity: 1; }
+  .back { display: none; border: 1px solid var(--line); background: var(--panel2); border-radius: 10px; padding: 6px 12px; margin-bottom: 12px; }
+  .legend { display: flex; gap: 10px; color: var(--muted); font-size: 12px; align-items: center; }
+  .legend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 4px; vertical-align: -1px; }
+
+  /* tablet: detail overlays */
+  @media (max-width: 1100px) {
+    main { grid-template-columns: 260px minmax(0, 1fr); }
+    .detail { position: fixed; inset: 0 0 0 auto; width: min(460px, 100%); transform: translateX(100%); transition: transform .2s;
+      z-index: 5; box-shadow: -20px 0 40px rgba(0,0,0,.5); }
+    .detail.open { transform: none; }
+    .detail .back { display: inline-block; }
+  }
+  /* phone: one screen at a time */
+  @media (max-width: 700px) {
+    header { padding: 10px 12px; }
+    .brand span { display: none; }
+    main { grid-template-columns: minmax(0, 1fr); }
+    .albums { display: none; padding: 14px; }
+    main.lvl1 .bands { display: none; } main.lvl1 .albums { display: block; }
+    .albums .back { display: inline-block; }
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .dcover { width: 78px; height: 78px; }
+    .dhead h2 { font-size: 17px; }
+    .ring.big { width: 84px; height: 84px; } .ring.big > div { width: 68px; height: 68px; font-size: 20px; }
+    .detail { width: 100%; }
+    .seg button { width: 42px; height: 36px; }
+    .bandhead h1 { font-size: 21px; } .ring { width: 64px; height: 64px; } .ring > div { width: 50px; height: 50px; font-size: 15px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand"><div class="disc"></div><span>Album Reviews</span></div>
+    <div class="chips" id="chips"></div>
+  </header>
+  <main id="main">
+    <section class="bands">
+      <div class="tools">
+        <input id="q" type="search" placeholder="Search bands">
+        <select id="sort">
+          <option value="az">A–Z</option>
+          <option value="hi">Top rated</option>
+          <option value="lo">Lowest rated</option>
+          <option value="todo">Unreviewed first</option>
+        </select>
+      </div>
+      <div id="bandList"><div class="empty"><div class="spinner"></div>Loading your collection…</div></div>
+    </section>
+    <section class="albums" id="albums"><div class="empty">Pick a band to see its albums.</div></section>
+    <section class="detail" id="detail"><div class="empty">Pick an album to score its tracks.</div></section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const S = { albums: [], byBand: {}, folder: 'All', band: null, album: null, tracks: [], q: '', sort: 'az' };
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const sortKey = s => s.toLowerCase().replace(/^the\s+/, '');
+
+/* ---------- colors: 0% red → 50% yellow → 100% green ---------- */
+function mix(a, b, t) {
+  const h = x => [1, 3, 5].map(i => parseInt(x.substr(i, 2), 16));
+  const A = h(a), B = h(b);
+  return 'rgb(' + A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(',') + ')';
+}
+function scoreColor(p) { // p 0..1
+  return p <= .5 ? mix('#e53935', '#fdd835', p / .5) : mix('#fdd835', '#43a047', (p - .5) / .5);
+}
+const pct = p => Math.round(p * 100) + '%';
+function pill(p) {
+  return p === null ? '<span class="pill none">—</span>'
+    : `<span class="pill" style="background:${scoreColor(p)}">${pct(p)}</span>`;
+}
+function ring(p, big) {
+  const c = p === null ? '#3a3f47' : scoreColor(p);
+  return `<div class="ring${big ? ' big' : ''}" style="--p:${p === null ? 0 : p * 100};--c:${c}"><div>${p === null ? '—' : pct(p)}</div></div>`;
+}
+
+/* ---------- scores ---------- */
+const albumScore = a => a.rated > 0 && a.n > 0 ? a.sum / a.n : null;
+function bandScore(b) {
+  const xs = (S.byBand[b] || []).map(albumScore).filter(x => x !== null);
+  return xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null;
+}
+function inFolder(a) {
+  if (S.folder === 'All') return true;
+  if (S.folder === 'Splits') return /split/i.test(a.folder);
+  return a.folder === S.folder;
+}
+
+/* ---------- load ---------- */
+function init() {
+  google.script.run.withSuccessHandler(d => {
+    S.albums = d.albums;
+    S.byBand = {};
+    S.albums.forEach(a => a.bands.forEach(b => (S.byBand[b] = S.byBand[b] || []).push(a)));
+    Object.values(S.byBand).forEach(l => l.sort((x, y) => (x.year || '9999').localeCompare(y.year || '9999') || x.title.localeCompare(y.title)));
+    renderChips(); renderBands();
+  }).withFailureHandler(err => $('bandList').innerHTML = `<div class="empty">Couldn't load: ${esc(err.message)}</div>`).getData();
+}
+
+function renderChips() {
+  const count = {};
+  S.albums.forEach(a => count[a.folder] = (count[a.folder] || 0) + 1);
+  const splits = S.albums.filter(a => /split/i.test(a.folder)).length;
+  const folders = Object.keys(count).sort((a, b) => count[b] - count[a]);
+  const opts = [['All', S.albums.length]];
+  if (splits) opts.push(['Splits', splits]);
+  folders.forEach(f => opts.push([f, count[f]]));
+  $('chips').innerHTML = opts.map(([f, n]) =>
+    `<button class="chip${S.folder === f ? ' on' : ''}" data-f="${esc(f)}">${esc(f === 'Splits' ? 'All splits' : f)}<small>${n}</small></button>`).join('');
+}
+$('chips').onclick = e => {
+  const b = e.target.closest('.chip'); if (!b) return;
+  S.folder = b.dataset.f; renderChips(); renderBands();
+  if (S.band) renderAlbums();
+};
+
+function visibleBands() {
+  const q = S.q.trim().toLowerCase();
+  let list = Object.keys(S.byBand).filter(b => S.byBand[b].some(inFolder) && (!q || b.toLowerCase().includes(q)));
+  const az = (a, b) => sortKey(a).localeCompare(sortKey(b));
+  if (S.sort === 'az') list.sort(az);
+  else if (S.sort === 'todo') list.sort((a, b) => (bandScore(a) !== null) - (bandScore(b) !== null) || az(a, b));
+  else list.sort((a, b) => {
+    const x = bandScore(a), y = bandScore(b);
+    if (x === null && y === null) return az(a, b);
+    if (x === null) return 1; if (y === null) return -1;
+    return (S.sort === 'hi' ? y - x : x - y) || az(a, b);
+  });
+  return list;
+}
+
+function renderBands() {
+  const list = visibleBands();
+  if (!list.length) { $('bandList').innerHTML = '<div class="empty">No bands match.</div>'; return; }
+  $('bandList').innerHTML = list.map(b => {
+    const al = S.byBand[b].filter(inFolder), rev = S.byBand[b].filter(a => a.rated > 0).length;
+    return `<div class="band${b === S.band ? ' on' : ''}" data-b="${esc(b)}">
+      <div class="name">${esc(b)}<div class="sub">${al.length} release${al.length === 1 ? '' : 's'} · ${rev} reviewed</div></div>
+      ${pill(bandScore(b))}</div>`;
+  }).join('');
+}
+$('bandList').onclick = e => {
+  const r = e.target.closest('.band'); if (!r) return;
+  S.band = r.dataset.b; S.album = null;
+  renderBands(); renderAlbums(); closeDetail(true);
+  $('main').classList.add('lvl1'); $('albums').scrollTop = 0;
+};
+$('q').oninput = e => { S.q = e.target.value; renderBands(); };
+$('sort').onchange = e => { S.sort = e.target.value; renderBands(); };
+
+function renderAlbums() {
+  const b = S.band; if (!b) return;
+  const all = S.byBand[b], al = all.filter(inFolder);
+  const rev = all.filter(a => a.rated > 0).length;
+  $('albums').innerHTML = `
+    <button class="back" id="backBands">‹ Bands</button>
+    <div class="bandhead">${ring(bandScore(b))}
+      <div><h1>${esc(b)}</h1><div class="meta">${all.length} release${all.length === 1 ? '' : 's'} · ${rev} reviewed${S.folder !== 'All' ? ` · showing ${esc(S.folder === 'Splits' ? 'splits' : S.folder)}` : ''}</div></div>
+    </div>
+    ${al.length ? `<div class="grid">${al.map(card).join('')}</div>` : '<div class="empty">Nothing by this band in this folder.</div>'}`;
+  $('backBands').onclick = () => { $('main').classList.remove('lvl1'); };
+}
+function card(a) {
+  const p = albumScore(a);
+  const others = a.bands.filter(x => x !== S.band);
+  return `<button class="card${S.album && S.album.row === a.row ? ' on' : ''}" data-r="${a.row}">
+    <div class="cover" style="${a.cover ? `background-image:url('${esc(a.cover)}')` : ''}">
+      ${a.cover ? '' : '<div class="ph"></div>'}
+      <span class="badge">${esc(a.folder)}</span><span class="pct">${pill(p)}</span></div>
+    <div class="info"><div class="t">${esc(a.title)}</div>
+      <div class="y">${esc(a.year || '')}${others.length ? ' · w/ ' + esc(others.join(', ')) : ''}</div>
+      <div class="bar"><i style="width:${a.n ? a.rated / a.n * 100 : 0}%;background:${p === null ? '#555' : scoreColor(p)}"></i></div></div>
+  </button>`;
+}
+$('albums').addEventListener('click', e => {
+  const c = e.target.closest('.card'); if (!c) return;
+  openAlbum(S.albums.find(a => a.row === Number(c.dataset.r)));
+});
+
+/* ---------- album detail ---------- */
+function openAlbum(a) {
+  S.album = a; S.tracks = [];
+  document.querySelectorAll('.card').forEach(c => c.classList.toggle('on', Number(c.dataset.r) === a.row));
+  $('detail').classList.add('open');
+  renderDetail(true);
+  google.script.run.withSuccessHandler(res => {
+    if (S.album !== a) return;
+    S.tracks = res.tracks;
+    if (res.cover && !a.cover) a.cover = res.cover;
+    a.n = res.tracks.length;
+    a.rated = res.tracks.filter(t => t.score !== '').length;
+    a.sum = res.tracks.reduce((s, t) => s + (t.score === '' ? 0 : Number(t.score)), 0);
+    renderDetail(false); refreshScores();
+  }).withFailureHandler(err => { if (S.album === a) $('trackList').innerHTML = `<div class="empty">${esc(err.message)}</div>`; })
+    .getTracks(a.id, a.row);
+}
+function closeDetail(silent) {
+  $('detail').classList.remove('open');
+  if (!silent) { S.album = null; document.querySelectorAll('.card.on').forEach(c => c.classList.remove('on')); }
+}
+
+function renderDetail(loading) {
+  const a = S.album;
+  $('detail').innerHTML = `
+    <div class="dhead">
+      <button class="back" id="backAlbums">‹ Back</button>
+      <div class="drow">
+        <div class="dcover" style="${a.cover ? `background-image:url('${esc(a.cover)}')` : ''}">${a.cover ? '' : '<div class="cover" style="background:none;width:100%"><div class="ph"></div></div>'}</div>
+        <div style="flex:1;min-width:0">
+          <h2>${esc(a.title)}</h2>
+          <div class="meta">${esc(a.bands.join(' / '))}</div>
+          <div class="meta">${esc([a.year, a.folder, a.format].filter(Boolean).join(' · '))}</div>
+        </div>
+        <div id="albumRing">${ring(albumScore(a), true)}</div>
+      </div>
+      <div class="progress"><span id="prog"></span>
+        <span class="legend"><span><svg viewBox="0 0 24 24" class="th up" style="color:#43a047"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/></svg></span><span><svg viewBox="0 0 24 24" class="th sd" style="color:#fdd835"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/></svg></span><span><svg viewBox="0 0 24 24" class="th dn" style="color:#e53935"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/></svg></span></span></div>
+      <div class="bar"><i id="progBar"></i></div>
+    </div>
+    <div class="tracks" id="trackList">${loading
+      ? `<div class="empty"><div class="spinner"></div>${a.status && /^loaded/.test(a.status) ? 'Loading tracks…' : 'Getting the track list from Discogs…'}</div>`
+      : S.tracks.length ? S.tracks.map(trackRow).join('') : '<div class="empty">No track list on Discogs for this release.<br>You can add tracks on the Tracks tab.</div>'}</div>`;
+  $('backAlbums').onclick = () => closeDetail(false);
+  refreshProgress();
+}
+function trackRow(t, i) {
+  const cls = t.score === '' ? '' : (t.score === 0 ? 'r0' : t.score === 0.5 ? 'r5' : 'r1') + ' scored';
+  const on = v => t.score !== '' && t.score === v ? ' on' : '';
+  return `<div class="track ${cls}" data-i="${i}">
+    <span class="pos">${esc(t.pos)}</span><span class="tt">${esc(t.title)}</span>
+    <span class="seg"><button class="s0${on(0)}" data-v="0" title="Thumbs down"><svg viewBox="0 0 24 24" class="th dn" style="color:#e53935"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/></svg></button><button class="s5${on(0.5)}" data-v="0.5" title="Sideways thumb"><svg viewBox="0 0 24 24" class="th sd" style="color:#fdd835"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/></svg></button><button class="s1${on(1)}" data-v="1" title="Thumbs up"><svg viewBox="0 0 24 24" class="th up" style="color:#43a047"><path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/></svg></button></span>
+  </div>`;
+}
+$('detail').addEventListener('click', e => {
+  const btn = e.target.closest('.seg button'); if (!btn) return;
+  const row = btn.closest('.track'), i = Number(row.dataset.i), t = S.tracks[i], a = S.album;
+  const v = Number(btn.dataset.v);
+  const prev = t.score, next = prev === v ? '' : v;          // tap the lit button again to clear
+  apply(a, t, prev, next);
+  row.outerHTML = trackRow(t, i);
+  google.script.run
+    .withSuccessHandler(newRow => { t.row = newRow; })
+    .withFailureHandler(err => {
+      apply(a, t, next, prev);
+      const el = document.querySelector(`.track[data-i="${i}"]`); if (el) el.outerHTML = trackRow(t, i);
+      toast('Not saved: ' + err.message);
+    })
+    .setScore(t.row, a.id, t.title, next);
+});
+function apply(a, t, from, to) {
+  if (from !== '') { a.rated--; a.sum -= from; }
+  if (to !== '') { a.rated++; a.sum += to; }
+  t.score = to;
+  refreshScores();
+}
+function refreshScores() {
+  const a = S.album; if (!a) return;
+  const ring_ = $('albumRing'); if (ring_) ring_.innerHTML = ring(albumScore(a), true);
+  refreshProgress();
+  // band header, card, band list
+  if (S.band) {
+    const hd = document.querySelector('.bandhead .ring'); if (hd) hd.outerHTML = ring(bandScore(S.band));
+    const c = document.querySelector(`.card[data-r="${a.row}"]`); if (c) c.outerHTML = card(a);
+  }
+  a.bands.forEach(b => {
+    const el = [...document.querySelectorAll('.band')].find(x => x.dataset.b === b);
+    if (el) el.querySelector('.pill').outerHTML = pill(bandScore(b));
+  });
+}
+function refreshProgress() {
+  const a = S.album; if (!a || !$('prog')) return;
+  $('prog').textContent = a.n ? `${a.rated} of ${a.n} tracks scored` : '';
+  const p = albumScore(a);
+  $('progBar').style.width = (a.n ? a.rated / a.n * 100 : 0) + '%';
+  $('progBar').style.background = p === null ? '#555' : scoreColor(p);
+}
+
+let tt;
+function toast(m) { const t = $('toast'); t.textContent = m; t.classList.add('show'); clearTimeout(tt); tt = setTimeout(() => t.classList.remove('show'), 3500); }
+
+init();
+</script>
+</body>
+</html>

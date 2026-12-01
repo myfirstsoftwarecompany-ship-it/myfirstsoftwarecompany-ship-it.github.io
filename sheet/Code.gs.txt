@@ -1,0 +1,962 @@
+/**
+ * Album Reviews v7 - track-by-track scoring for a Discogs collection.
+ * The Google Sheet stores everything; the phone app talks to it through this script.
+ * Project files: Code.gs (this file) and an HTML file named "App" (desktop review window).
+ */
+
+const SH = { BANDS: 'Bands', ALBUMS: 'Albums', TRACKS: 'Tracks' };
+const COL = { BAND: 1, ALBUM: 2, YEAR: 3, FOLDER: 4, FORMAT: 5, ID: 6, NTRACKS: 7, RATED: 8, SCORE: 9,
+              STATUS: 10, BANDS: 11, KEY: 12, COVER: 13, NOTES: 14, GENRE: 15, STYLE: 16, TA_DONE: 17 };
+const T_ARTIST = 8;   // Tracks tab: column H holds each track's own artist (splits, compilations)
+const RUN_LIMIT_MS = 5 * 60 * 1000;
+const API_VERSION = 7;
+const RED = '#e53935', YELLOW = '#fdd835', GREEN = '#43a047';
+
+/* ================================================================ menu / app */
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Album Reviews')
+    .addItem('Open review app', 'openApp')
+    .addSeparator()
+    .addItem('Fetch track lists & covers from Discogs', 'fetchTracklists')
+    .addItem('Stop background fetching', 'stopFetching')
+    .addItem('Clean up duplicate tracks', 'cleanUpDuplicates')
+    .addItem('Sync new records from Discogs now', 'syncCollectionMenu')
+    .addItem('Discogs username & token', 'setToken')
+    .addItem('Song recognition key (AudD)', 'setRecognitionKey')
+    .addItem('Lyrics key (Genius)', 'setLyricsKey')
+    .addSeparator()
+    .addItem('Connect phone app', 'showConnect')
+    .addSeparator()
+    .addItem('Rebuild Bands list', 'buildBands')
+    .addItem('Set up / upgrade tabs', 'setUp')
+    .addToUi();
+}
+
+function openApp() {
+  const html = HtmlService.createHtmlOutputFromFile('App').setWidth(1280).setHeight(820);
+  SpreadsheetApp.getUi().showModalDialog(html, 'Album Reviews');
+}
+
+/** Web app entry point. With ?action=... it is the phone app's API; without, the review window. */
+function doGet(e) {
+  if (e && e.parameter && e.parameter.action) return api_(e.parameter, null);
+  return HtmlService.createHtmlOutputFromFile('App')
+    .setTitle('Album Reviews')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1');
+}
+
+function doPost(e) {
+  let body = {};
+  try { body = JSON.parse(e.postData.contents || '{}'); } catch (err) { return json_({ ok: false, error: 'Bad request' }); }
+  return api_(body, body);
+}
+
+/* ================================================================ phone app API */
+
+function api_(p, body) {
+  try {
+    if (!p.key || p.key !== appKey_()) return json_({ ok: false, error: 'Wrong connection code. Copy it again from the sheet: Album Reviews > Connect phone app.' });
+    switch (p.action) {
+      case 'ping':   return json_({ ok: true, version: API_VERSION, title: SpreadsheetApp.getActive().getName() });
+      case 'all':    return json_(Object.assign({ ok: true, version: API_VERSION }, getAll()));
+      case 'tracks': return json_(Object.assign({ ok: true }, getTracks(String(p.id), Number(p.row))));
+      case 'scores': return json_({ ok: true, results: setScores((body && body.ops) || []) });
+      case 'sync':   return json_(Object.assign({ ok: true }, syncCollection()));
+      case 'identify': return json_(Object.assign({ ok: true }, identifySong_(body || p)));
+      case 'lyrics':   return json_(Object.assign({ ok: true }, getLyrics_(p)));
+      case 'credits':  return json_({ ok: true, credits: getCredits_(String(p.id)) });
+      default:       return json_({ ok: false, error: 'Unknown action' });
+    }
+  } catch (err) {
+    return json_({ ok: false, error: String(err && err.message || err) });
+  }
+}
+
+function json_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function appKey_() {
+  const p = PropertiesService.getScriptProperties();
+  let k = p.getProperty('APP_KEY');
+  if (!k) { k = Utilities.getUuid().replace(/-/g, ''); p.setProperty('APP_KEY', k); }
+  return k;
+}
+
+/** Everything the phone app needs, in one go: albums plus every loaded track. */
+function getAll() {
+  const ss = SpreadsheetApp.getActive();
+  const albums = ss.getSheetByName(SH.ALBUMS);
+  const tracks = ss.getSheetByName(SH.TRACKS);
+  const n = lastDataRow_(albums, COL.ID) - 1;
+  const a = n > 0 ? albums.getRange(2, 1, n, COL.STYLE).getValues() : [];
+  const list = [];
+  a.forEach((r, i) => {
+    const id = String(r[COL.ID - 1]); if (!id) return;
+    const bands = String(r[COL.BANDS - 1] || '').split(' / ').map(x => x.trim()).filter(String);
+    const split = v => String(v || '').split(',').map(x => x.trim()).filter(String);
+    list.push({ row: i + 2, note: String(r[COL.NOTES - 1] || ''), genres: split(r[COL.GENRE - 1]), styles: split(r[COL.STYLE - 1]), id: id, artist: String(r[0]), title: String(r[1]), year: r[2] ? String(r[2]) : '',
+      folder: String(r[3]), format: String(r[4]), status: String(r[COL.STATUS - 1] || ''),
+      bands: bands.length ? bands : defaultBands_(r[0], r[1], r[3]), comp: isComp_(r[0], r[3]),
+      cover: /^https?:/.test(String(r[COL.COVER - 1])) ? String(r[COL.COVER - 1]) : '' });
+  });
+  const tmap = {};
+  const tn = lastTrackRow(tracks) - 1;
+  if (tn > 0) {
+    tracks.getRange(2, 3, tn, 6).getValues().forEach((r, i) => {
+      const id = String(r[0]); if (!id) return;
+      const row = [i + 2, String(r[1]), String(r[2]), r[3] === '' ? '' : Number(r[3])];
+      if (r[5]) row.push(String(r[5]));
+      (tmap[id] = tmap[id] || []).push(row);
+    });
+  }
+  return { albums: list, tracks: tmap, at: Date.now() };
+}
+
+/** Apply a batch of score changes: [{id, title, pos, value}]. Matches by release + title, so row moves don't matter. */
+function setScores(ops) {
+  const lock = LockService.getDocumentLock();
+  lock.waitLock(30000);
+  try {
+    const tr = SpreadsheetApp.getActive().getSheetByName(SH.TRACKS);
+    const cache = {};
+    return ops.map(op => {
+      if (op.type === 'note') return saveNote_(op);
+      const id = String(op.id);
+      const list = cache[id] || (cache[id] = tracksFor(id));
+      const hit = list.find(t => t.title === String(op.title) && (op.pos === undefined || t.pos === String(op.pos)))
+        || list.find(t => t.title === String(op.title));
+      if (!hit) return { uid: op.uid, ok: false, error: 'Track not found' };
+      const v = op.value === '' || op.value === null || op.value === undefined ? '' : Number(op.value);
+      tr.getRange(hit.row, 6).setValue(v);
+      return { uid: op.uid, ok: true };
+    });
+  } finally {
+    SpreadsheetApp.flush();
+    lock.releaseLock();
+  }
+}
+
+/* ---------------- song recognition (AudD). The key stays here, never in the phone app. */
+
+function setRecognitionKey() {
+  const ui = SpreadsheetApp.getUi();
+  const p = PropertiesService.getUserProperties();
+  const r = ui.prompt('Song recognition key',
+    'Sign up free at dashboard.audd.io and paste your API token here. The first 300 songs are free, then about $5 per 1,000. ' +
+    (p.getProperty('AUDD_TOKEN') ? 'A key is saved; leave blank to keep it.' : 'No key saved yet.'), ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  if (r.getResponseText().trim()) p.setProperty('AUDD_TOKEN', r.getResponseText().trim());
+  SpreadsheetApp.getActive().toast('Saved. Tap the microphone in the phone app to identify a song.', 'Album Reviews', 8);
+}
+
+function identifySong_(body) {
+  const token = PropertiesService.getUserProperties().getProperty('AUDD_TOKEN');
+  if (!token) throw new Error('Song recognition isn\'t set up yet. In the sheet, choose Album Reviews > Song recognition key (AudD).');
+  if (!body || !body.audio) throw new Error('No audio was received. Try again.');
+  const mime = String(body.mime || 'audio/webm').split(';')[0];
+  const ext = /mp4|aac|m4a/.test(mime) ? 'm4a' : /ogg/.test(mime) ? 'ogg' : /wav/.test(mime) ? 'wav' : 'webm';
+  const blob = Utilities.newBlob(Utilities.base64Decode(body.audio), mime, 'clip.' + ext);
+  const res = UrlFetchApp.fetch('https://api.audd.io/', {
+    method: 'post', muteHttpExceptions: true,
+    payload: { api_token: token, file: blob, return: 'spotify' }
+  });
+  let j;
+  try { j = JSON.parse(res.getContentText()); } catch (e) { throw new Error('The recognition service didn\'t answer. Try again.'); }
+  if (j.status !== 'success') throw new Error('Recognition service: ' + ((j.error && j.error.error_message) || 'unknown error'));
+  if (!j.result) return { found: false };
+  const r = j.result, sp = r.spotify || {}, imgs = (sp.album && sp.album.images) || [];
+  return { found: true, artist: r.artist || '', title: r.title || '', album: r.album || '',
+    year: String(r.release_date || '').slice(0, 4), art: imgs.length ? imgs[0].url : '' };
+}
+
+/* ---------------- lyrics: finds the song with the official Genius API; the app then shows Genius's own lyrics embed.
+   The token stays here, never in the phone app. */
+
+function setLyricsKey() {
+  const ui = SpreadsheetApp.getUi();
+  const p = PropertiesService.getUserProperties();
+  const r = ui.prompt('Lyrics key (Genius)',
+    'Sign in at genius.com/api-clients, create an API client (any name; website can be your app address), ' +
+    'click "Generate Access Token" and paste the token here. ' +
+    (p.getProperty('GENIUS_TOKEN') ? 'A token is saved; leave blank to keep it.' : 'No token saved yet.'), ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  if (r.getResponseText().trim()) p.setProperty('GENIUS_TOKEN', r.getResponseText().trim());
+  SpreadsheetApp.getActive().toast('Saved. Tap the lyrics button next to any track in the phone app.', 'Album Reviews', 8);
+}
+
+function getLyrics_(p) {
+  const token = PropertiesService.getUserProperties().getProperty('GENIUS_TOKEN');
+  if (!token) throw new Error('Lyrics aren\'t set up yet. In the sheet, choose Album Reviews > Lyrics key (Genius).');
+  const title = String(p.title || '').trim();
+  if (!title) throw new Error('No track title.');
+  const artists = String(p.artists || '').split('|').map(x => x.trim()).filter(String);
+  const nt = normTitle(title.replace(/\(.*?\)|\[.*?\]/g, ' '));
+  const na = artists.map(a => normTitle(a).replace(/^the /, ''));
+  const near = (x, y) => x && y && (x === y || (Math.min(x.length, y.length) > 3 && (x.indexOf(y) >= 0 || y.indexOf(x) >= 0)));
+  const queries = artists.length ? artists.map(a => a + ' ' + title) : [title];
+  let fallback = null;
+  for (let q = 0; q < queries.length; q++) {
+    const res = UrlFetchApp.fetch('https://api.genius.com/search?q=' + encodeURIComponent(queries[q]),
+      { headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true });
+    if (res.getResponseCode() === 401) throw new Error('Genius didn\'t accept the token. Check it under Album Reviews > Lyrics key (Genius).');
+    if (res.getResponseCode() === 429) throw new Error('Genius is busy. Try again in a minute.');
+    let j; try { j = JSON.parse(res.getContentText()); } catch (e) { continue; }
+    const hits = ((j.response && j.response.hits) || []).filter(h => h.type === 'song' && h.result).map(h => h.result);
+    for (let i = 0; i < hits.length; i++) {
+      const h = hits[i], ht = normTitle(String(h.title || '').replace(/\(.*?\)|\[.*?\]/g, ' '));
+      const ha = normTitle((h.primary_artist && h.primary_artist.name) || h.artist_names || '').replace(/^the /, '');
+      if (near(ht, nt) && (!na.length || na.some(a => near(a, ha)))) {
+        return { found: true, id: h.id, url: h.url, title: h.title, artist: h.artist_names || (h.primary_artist && h.primary_artist.name) || '',
+          art: h.song_art_image_thumbnail_url || '' };
+      }
+      if (!fallback && near(ht, nt)) fallback = h;
+    }
+  }
+  if (fallback) return { found: true, maybe: true, id: fallback.id, url: fallback.url, title: fallback.title, artist: fallback.artist_names || '' };
+  return { found: false, search: 'https://genius.com/search?q=' + encodeURIComponent(((artists[0] || '') + ' ' + title).trim()) };
+}
+
+/* ---------------- credits from Discogs: musicians, studios, engineers, labels, notes */
+
+function getCredits_(id) {
+  if (!id) throw new Error('No release id.');
+  const cache = CacheService.getScriptCache(), ck = 'credits:' + id;
+  const hit = cache.get(ck);
+  if (hit) return JSON.parse(hit);
+  const d = discogsRelease(id);
+  if (!d) throw new Error('Discogs didn\'t respond. Try again in a minute.');
+  const clean = s => String(s || '').replace(/\s*\(\d+\)$/, '').replace(/\*$/, '').trim();
+  const people = {}, order = [];
+  const add = (x, tracks) => {
+    const name = clean(x.anv || x.name), role = String(x.role || '').trim();
+    if (!name || !role) return;
+    if (!people[name]) { people[name] = {}; order.push(name); }
+    String(role).split(/,\s*(?![^\[]*\])/).forEach(r => {
+      r = r.trim(); if (!r) return;
+      const set = people[name][r] || (people[name][r] = []);
+      String(tracks || x.tracks || '').split(/,\s*/).filter(String).forEach(t => { if (set.indexOf(t) < 0) set.push(t); });
+    });
+  };
+  (d.extraartists || []).forEach(x => add(x, x.tracks));
+  (d.tracklist || []).forEach(t => {
+    (t.extraartists || []).forEach(x => add(x, t.position));
+    (t.sub_tracks || []).forEach(st => (st.extraartists || []).forEach(x => add(x, st.position)));
+  });
+  const credits = order.map(n => ({ name: n, roles: Object.keys(people[n]).map(r => ({ role: r, tracks: people[n][r].join(', ') })) }));
+  const companies = (d.companies || []).map(c => ({ type: String(c.entity_type_name || ''), name: clean(c.name) })).filter(c => c.name);
+  const labels = (d.labels || []).map(l => clean(l.name) + (l.catno && !/^none$/i.test(l.catno) ? ' \u2013 ' + l.catno : ''));
+  const notes = String(d.notes || '')
+    .replace(/\[url=[^\]]*\]([\s\S]*?)\[\/url\]/g, '$1')
+    .replace(/\[(?:a|l|r|m)=([^\]]*)\]/g, '$1').replace(/\[(?:a|l|r|m)\d+\]/g, '')
+    .replace(/\[\/?(?:b|i|u)\]/g, '').replace(/[ \t]{2,}/g, ' ').trim().slice(0, 2000);
+  const out = { released: String(d.released_formatted || d.released || ''), country: String(d.country || ''),
+    labels: labels, companies: companies, credits: credits, notes: notes, url: String(d.uri || '') };
+  try { cache.put(ck, JSON.stringify(out), 21600); } catch (e) {}
+  return out;
+}
+
+/** Album notes live in the Notes column of the Albums tab. */
+function saveNote_(op) {
+  const albums = SpreadsheetApp.getActive().getSheetByName(SH.ALBUMS);
+  const id = String(op.id);
+  let row = Number(op.row);
+  if (!(row > 1) || String(albums.getRange(row, COL.ID).getValue()) !== id) {
+    const hit = albums.getRange(2, COL.ID, Math.max(lastDataRow_(albums, COL.ID) - 1, 1), 1)
+      .createTextFinder(id).matchEntireCell(true).findNext();
+    if (!hit) return { uid: op.uid, ok: false, error: 'Album not found' };
+    row = hit.getRow();
+  }
+  albums.getRange(row, COL.NOTES).setValue(String(op.note || '').slice(0, 5000));
+  return { uid: op.uid, ok: true };
+}
+
+/** Sheet menu: asks for the web app URL once, then shows the one-line code to paste into the phone app. */
+function showConnect() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  let url = props.getProperty('WEBAPP_URL') || '';
+  const r = ui.prompt('Connect phone app - step 1 of 2',
+    'Paste your Web app URL. To find it: Extensions > Apps Script > Deploy > Manage deployments, ' +
+    'click your Web app deployment and copy the URL ending in /exec.' +
+    (url ? '\n\nCurrently using:\n' + url + '\n\nLeave blank to keep it.' : ''), ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  const typed = r.getResponseText().trim();
+  if (typed) {
+    if (!/^https:\/\/script\.google\.com\/(a\/macros\/[^/]+|macros)\/s\/[\w-]+\/exec\/?$/.test(typed)) {
+      ui.alert('That doesn\'t look like a Web app URL. It should start with https://script.google.com/macros/s/ and end with /exec ' +
+        '(not /dev). Copy it from Deploy > Manage deployments.');
+      return;
+    }
+    url = typed.replace(/\/$/, '');
+    props.setProperty('WEBAPP_URL', url);
+  }
+  if (!url) { ui.alert('Paste the Web app URL first (Deploy > Manage deployments).'); return; }
+  const code = connectCode_();
+  const email = Session.getActiveUser().getEmail();
+  const t = HtmlService.createHtmlOutput(
+    '<div style="font:14px Arial;line-height:1.5">' +
+    '<p>Paste this code into the phone app (first screen, or Settings &gt; Change connection):</p>' +
+    '<textarea id="c" readonly style="width:100%;height:90px;font:12px monospace">' + code + '</textarea>' +
+    '<p><button onclick="document.getElementById(\'c\').select();document.execCommand(\'copy\');this.textContent=\'Copied\'">Copy</button> ' +
+    (email ? '<button onclick="this.disabled=true;google.script.run.withSuccessHandler(function(){document.getElementById(\'m\').textContent=\'Sent - open it on your phone.\'}).emailConnectCode()">Email it to ' + email + '</button>' : '') +
+    '</p><p id="m" style="color:#2e7d32"></p>' +
+    '<p style="color:#666">Test: open <a target="_blank" href="' + url + '?action=ping">this link</a>. It should show a short line of text starting with {"ok":false. ' +
+    'If you see a Google sign-in page instead, the deployment\'s access isn\'t set to "Anyone".</p>' +
+    '<p style="color:#666">Keep the code private: anyone with it can change your scores.</p></div>'
+  ).setWidth(480).setHeight(400);
+  ui.showModalDialog(t, 'Connect phone app - step 2 of 2');
+}
+
+function connectCode_() {
+  const url = PropertiesService.getScriptProperties().getProperty('WEBAPP_URL') || ScriptApp.getService().getUrl();
+  return Utilities.base64EncodeWebSafe(url + '|' + appKey_());
+}
+
+function emailConnectCode() {
+  MailApp.sendEmail(Session.getActiveUser().getEmail(), 'Album Reviews - phone app connection code',
+    'Copy this code and paste it into the Album Reviews app (first screen, or Settings > Change connection):\n\n' + connectCode_() +
+    '\n\nApp: https://myfirstsoftwarecompany-ship-it.github.io\n\nKeep it private: anyone with it can change your scores.');
+}
+
+/** Last row with a value in the given column (getLastRow() counts the formula columns). */
+function lastDataRow_(sh, col) {
+  const max = sh.getMaxRows();
+  if (String(sh.getRange(max, col).getValue()) !== '') return max;
+  return Math.max(sh.getRange(max, col).getNextDataCell(SpreadsheetApp.Direction.UP).getRow(), 1);
+}
+
+/* ================================================================ setup */
+
+function setUp() {
+  const ss = SpreadsheetApp.getActive();
+  const albums = ss.getSheetByName(SH.ALBUMS);
+  if (!albums) throw new Error('Albums tab not found.');
+
+  // Retire the v1 Review tab and its edit trigger.
+  const oldReview = ss.getSheetByName('Review');
+  if (oldReview) ss.deleteSheet(oldReview);
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'handleEdit')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+
+  // Albums headers and live formulas
+  albums.getRange(1, 1, 1, 13).setValues([['Release Artist', 'Album', 'Year', 'Folder', 'Format', 'Discogs ID',
+    'Tracks', 'Rated', 'Album Score', 'Track list', 'Bands (edit me)', 'Band key', 'Cover']]);
+  albums.getRange('G2').setFormula('=ARRAYFORMULA(IF(F2:F="","",COUNTIF(Tracks!C2:C,F2:F)))');
+  albums.getRange('H2').setFormula('=ARRAYFORMULA(IF(F2:F="","",COUNTIFS(Tracks!C2:C,F2:F,Tracks!F2:F,"<>")))');
+  albums.getRange('I2').setFormula('=ARRAYFORMULA(IF(F2:F="","",IF(H2:H=0,"",SUMIF(Tracks!C2:C,F2:F,Tracks!G2:G)/G2:G)))');
+  albums.getRange('L2').setFormula('=ARRAYFORMULA(IF(K2:K="","","|"&SUBSTITUTE(K2:K," / ","|")&"|"))');
+  albums.getRange('I2:I').setNumberFormat('0%');
+  albums.getRange(1, COL.NOTES, 1, 4).setValues([['Notes', 'Genre', 'Style', 'Track artists']]);
+
+  // Fill the Bands column for any release that doesn't have one yet (keeps your edits).
+  const n = lastDataRow_(albums, COL.ID) - 1;
+  if (n > 0) {
+    const vals = albums.getRange(2, 1, n, COL.BANDS).getValues();
+    // Compilations whose Bands cell still holds the automatic artist list are switched to the compilation's name.
+    const out = vals.map(r => {
+      const cur = String(r[COL.BANDS - 1] || '');
+      if (!cur) return [defaultBands_(r[0], r[1], r[3]).join(' / ')];
+      if (isComp_(r[0], r[3]) && cur === splitBands(r[0], r[3]).join(' / ')) return [String(r[1])];
+      return [cur];
+    });
+    albums.getRange(2, COL.BANDS, n, 1).setValues(out);
+  }
+  albums.hideColumns(COL.KEY);
+  albums.hideColumns(COL.COVER);
+  albums.setColumnWidth(COL.BANDS, 280);
+  styleHeader(albums, 17);
+  albums.getRange(1, COL.BANDS).setBackground('#f9a825').setFontColor('#000000');
+  setGradient(albums, albums.getRange('I2:I'));
+
+  // Tracks
+  let tracks = ss.getSheetByName(SH.TRACKS);
+  if (!tracks) tracks = ss.insertSheet(SH.TRACKS);
+  tracks.getRange('A1:H1').setValues([['Release Artist', 'Album', 'Discogs ID', '#', 'Track', 'Score', 'Score (num)', 'Track artist']]);
+  tracks.getRange('G2').setFormula('=ARRAYFORMULA(IF(F2:F="","",VALUE(F2:F)))');
+  tracks.hideColumns(7);
+  styleHeader(tracks, 8);
+  tracks.getRange('F2:F').setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireValueInList(['0', '0.5', '1'], true).setAllowInvalid(false).build());
+  setTrackColors(tracks);
+
+  buildBands();
+  appKey_();
+  ensureDailySync_();
+  ss.setActiveSheet(ss.getSheetByName(SH.BANDS));
+  ss.toast('Upgrade done. Next: Album Reviews > Discogs username & token, then Fetch track lists & covers.', 'Album Reviews', 15);
+}
+
+function buildBands() {
+  const ss = SpreadsheetApp.getActive();
+  const albums = ss.getSheetByName(SH.ALBUMS);
+  const n = lastDataRow_(albums, COL.ID) - 1;
+  const credit = n > 0 ? albums.getRange(2, COL.BANDS, n, 1).getValues() : [];
+  const set = new Set();
+  credit.forEach(r => String(r[0]).split(' / ').map(s => s.trim()).filter(String).forEach(b => set.add(b)));
+  const bands = [...set].sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
+
+  let sh = ss.getSheetByName(SH.BANDS);
+  if (!sh) sh = ss.insertSheet(SH.BANDS, 0);
+  sh.clear();
+  sh.clearConditionalFormatRules();
+  sh.getRange('A1:D1').setValues([['Band', 'Releases', 'Reviewed', 'Band Score']]);
+  const crit = r => `"*|"&SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(A${r},"~","~~"),"*","~*"),"?","~?")&"|*"`;
+  const rows = bands.map((b, i) => {
+    const r = i + 2;
+    return [b,
+      `=COUNTIF(Albums!L:L,${crit(r)})`,
+      `=COUNTIFS(Albums!L:L,${crit(r)},Albums!H:H,">0")`,
+      `=IFERROR(AVERAGEIFS(Albums!I:I,Albums!L:L,${crit(r)},Albums!H:H,">0"),"")`];
+  });
+  if (rows.length) {
+    sh.getRange(2, 1, rows.length, 4).setValues(rows);
+    sh.getRange(2, 4, rows.length, 1).setNumberFormat('0%');
+  }
+  styleHeader(sh, 4);
+  sh.setColumnWidth(1, 280);
+  setGradient(sh, sh.getRange('D2:D'));
+}
+
+/* ================================================================ band credits */
+
+const SINGLE_ACTS_WITH_COMMAS = ['Emerson, Lake & Palmer', 'Crosby, Stills, Nash & Young', 'Earth, Wind & Fire',
+  'Blood, Sweat & Tears', 'Peter, Paul And Mary', 'Sheena, Anika And Augusta', 'Defiance, Ohio',
+  'Tyler, The Creator', 'The World / Inferno Friendship Society', 'I Love You, I Love You',
+  'Nelly F/ Paul Wall, Ali & Gipp'];
+
+/** Turn a Discogs artist string into the list of bands on the release. */
+function splitBands(artist, folder) {
+  let s = String(artist || '').replace(/\s*\(\d+\)/g, '').replace(/\s+/g, ' ').trim();
+  if (!s) return [];
+  const isSplit = /split/i.test(String(folder || ''));
+  const protectedNames = [];
+  SINGLE_ACTS_WITH_COMMAS.forEach((name, i) => {
+    const re = new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    s = s.replace(re, m => { protectedNames[i] = m; return '\u0000' + i + '\u0000'; });
+  });
+  let parts = s.split(/\s+\/\s+|\s+\|\s+|\s+\u2022\s+|,\s+|\s+vs\.?\s+|\s+x\s+/i);
+  if (isSplit) parts = [].concat(...parts.map(p => p.split(/\s+\+\s+|\s+plus\s+/i)));
+  const out = [];
+  parts.forEach(p => {
+    p = p.replace(/\u0000(\d+)\u0000/g, (m, i) => protectedNames[i]);
+    p = p.split(' = ')[0].trim();
+    if (p && !out.some(o => o.toLowerCase() === p.toLowerCase())) out.push(p);
+  });
+  return out;
+}
+
+/** Compilations (or "Various" releases) get one page named after the compilation itself. */
+function isComp_(artist, folder) {
+  return /comp(il|li)ation|^comps?$/i.test(String(folder || '').trim()) || /^various\b/i.test(String(artist || '').trim());
+}
+function defaultBands_(artist, title, folder) {
+  return isComp_(artist, folder) ? [String(title || '').trim()] : splitBands(artist, folder);
+}
+function isMulti_(artist, folder) {
+  return isComp_(artist, folder) || splitBands(artist, folder).length > 1;
+}
+
+function sortKey(s) { return String(s).toLowerCase().replace(/^the\s+/, ''); }
+
+/* ================================================================ app data */
+
+function getData() {
+  const ss = SpreadsheetApp.getActive();
+  const albums = ss.getSheetByName(SH.ALBUMS);
+  const tracks = ss.getSheetByName(SH.TRACKS);
+  const n = lastDataRow_(albums, COL.ID) - 1;
+  const a = n > 0 ? albums.getRange(2, 1, n, COL.COVER).getValues() : [];
+
+  // per-release track count, rated count and score sum
+  const stats = {};
+  const tn = lastTrackRow(tracks) - 1;
+  if (tn > 0) {
+    tracks.getRange(2, 3, tn, 4).getValues().forEach(r => {
+      const id = String(r[0]); if (!id) return;
+      const s = stats[id] || (stats[id] = { n: 0, rated: 0, sum: 0 });
+      s.n++;
+      if (r[3] !== '' && r[3] !== null) { s.rated++; s.sum += Number(r[3]) || 0; }
+    });
+  }
+
+  const list = [];
+  a.forEach((r, i) => {
+    const id = String(r[COL.ID - 1]); if (!id) return;
+    const s = stats[id] || { n: 0, rated: 0, sum: 0 };
+    const bands = String(r[COL.BANDS - 1] || '').split(' / ').map(x => x.trim()).filter(String);
+    list.push({
+      row: i + 2, id: id, artist: String(r[0]), title: String(r[1]), year: r[2] ? String(r[2]) : '',
+      folder: String(r[3]), format: String(r[4]), status: String(r[COL.STATUS - 1] || ''),
+      bands: bands.length ? bands : splitBands(r[0], r[3]),
+      cover: /^https?:/.test(String(r[COL.COVER - 1])) ? String(r[COL.COVER - 1]) : '',
+      n: s.n, rated: s.rated, sum: s.sum
+    });
+  });
+  return { albums: list };
+}
+
+function getTracks(id, albumRow) {
+  id = String(id);
+  let list = tracksFor(id);
+  if (!list.length) {
+    const albums = SpreadsheetApp.getActive().getSheetByName(SH.ALBUMS);
+    const r = albums.getRange(albumRow, 1, 1, COL.COVER).getValues()[0];
+    if (String(r[COL.ID - 1]) === id) {
+      loadRelease(albumRow, r);
+      list = tracksFor(id);
+    }
+  }
+  const cover = SpreadsheetApp.getActive().getSheetByName(SH.ALBUMS).getRange(albumRow, COL.COVER).getValue();
+  return { tracks: list.map(t => ({ row: t.row, pos: t.pos, title: t.title, score: t.score, artist: t.artist })),
+           cover: /^https?:/.test(String(cover)) ? String(cover) : '' };
+}
+
+function setScore(row, id, title, value) {
+  const tracks = SpreadsheetApp.getActive().getSheetByName(SH.TRACKS);
+  let target = row;
+  const check = tracks.getRange(row, 3, 1, 3).getValues()[0];
+  if (String(check[0]) !== String(id) || String(check[2]) !== String(title)) {   // rows moved; find it again
+    const hit = tracksFor(String(id)).find(t => String(t.title) === String(title));
+    if (!hit) throw new Error('Track not found - reload the app.');
+    target = hit.row;
+  }
+  tracks.getRange(target, 6).setValue(value === '' || value === null ? '' : Number(value));
+  return target;
+}
+
+/** Last row on the Tracks tab with a Discogs ID. (getLastRow() is thrown off by the helper formula column.) */
+function lastTrackRow(tr) {
+  const max = tr.getMaxRows();
+  if (String(tr.getRange(max, 3).getValue()) !== '') return max;
+  const r = tr.getRange(max, 3).getNextDataCell(SpreadsheetApp.Direction.UP).getRow();
+  return Math.max(r, 1);
+}
+
+function tracksFor(id) {
+  const tr = SpreadsheetApp.getActive().getSheetByName(SH.TRACKS);
+  const last = lastTrackRow(tr);
+  if (last < 2) return [];
+  const cells = tr.getRange(2, 3, last - 1, 1).createTextFinder(id).matchEntireCell(true).findAll();
+  if (!cells.length) return [];
+  const rows = cells.map(c => c.getRow());
+  const first = Math.min(...rows), end = Math.max(...rows);
+  const block = tr.getRange(first, 1, end - first + 1, T_ARTIST).getValues();
+  const out = [];
+  block.forEach((r, i) => {
+    if (String(r[2]) === id) out.push({ row: first + i, pos: String(r[3]), title: String(r[4]), score: r[5] === '' ? '' : Number(r[5]), artist: String(r[T_ARTIST - 1] || '') });
+  });
+  return out;
+}
+
+/* ================================================================ Discogs */
+
+function setToken() {
+  const ui = SpreadsheetApp.getUi();
+  const p = PropertiesService.getUserProperties();
+  const u = ui.prompt('Discogs username',
+    'Your Discogs username (used to pick up new records automatically). Currently: ' + (p.getProperty('DISCOGS_USER') || 'not set'),
+    ui.ButtonSet.OK_CANCEL);
+  if (u.getSelectedButton() !== ui.Button.OK) return;
+  if (u.getResponseText().trim()) p.setProperty('DISCOGS_USER', u.getResponseText().trim());
+  const t = ui.prompt('Discogs personal access token',
+    'Needed if your collection is private, and makes loading faster. From discogs.com > Settings > Developers > Generate new token. Leave blank to keep the current one' +
+    (p.getProperty('DISCOGS_TOKEN') ? ' (one is saved).' : ' (none saved).'), ui.ButtonSet.OK_CANCEL);
+  if (t.getSelectedButton() === ui.Button.OK && t.getResponseText().trim()) p.setProperty('DISCOGS_TOKEN', t.getResponseText().trim());
+  ensureDailySync_();
+  SpreadsheetApp.getActive().toast('Saved. Checking your Discogs collection now (adds genres, styles and any new records)...', 'Album Reviews', 20);
+  try {
+    const r = syncCollection();
+    SpreadsheetApp.getActive().toast(r.message + ' Genres and styles are filled in.', 'Album Reviews', 12);
+  } catch (err) {
+    ui.alert(String(err.message || err));
+  }
+}
+
+/** Loads missing track lists and cover art. Only one copy runs at a time. */
+function fetchTracklists() {
+  const runLock = LockService.getScriptLock();
+  if (!runLock.tryLock(1000)) return;          // another fetch is already running
+  try {
+    const start = Date.now();
+    const ss = SpreadsheetApp.getActive();
+    const albums = ss.getSheetByName(SH.ALBUMS);
+    const rows = albums.getRange(1, 1, lastDataRow_(albums, COL.ID), COL.TA_DONE).getValues();
+    const token = PropertiesService.getUserProperties().getProperty('DISCOGS_TOKEN');
+    const pause = token ? 1100 : 2500;
+
+    let done = 0, remaining = 0;
+    for (let i = 1; i < rows.length; i++) {
+      const r = rows[i];
+      const needsTracks = r[COL.ID - 1] && !/^(loaded|none)/.test(String(r[COL.STATUS - 1]));
+      const needsCover = r[COL.ID - 1] && (!r[COL.COVER - 1] || isSmallCover_(r[COL.COVER - 1]));
+      const needsArtists = r[COL.ID - 1] && /^loaded/.test(String(r[COL.STATUS - 1])) && !r[COL.TA_DONE - 1] && isMulti_(r[0], r[3]);
+      if (!needsTracks && !needsCover && !needsArtists) continue;
+      if (Date.now() - start > RUN_LIMIT_MS) { remaining++; continue; }
+      loadRelease(i + 1, r);
+      done++;
+      Utilities.sleep(pause);
+    }
+
+    if (remaining > 0) {
+      if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'fetchTracklists')) {
+        ScriptApp.newTrigger('fetchTracklists').timeBased().everyMinutes(10).create();
+      }
+      ss.toast(`Updated ${done} albums. ${remaining} to go - continuing in the background.`, 'Album Reviews', 10);
+    } else {
+      stopFetching();
+      ss.toast('All track lists and covers loaded.', 'Album Reviews', 10);
+    }
+  } finally {
+    runLock.releaseLock();
+  }
+}
+
+function stopFetching() {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'fetchTracklists')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+}
+
+/** Covers saved by v2 were 150px thumbnails (blurry). */
+function isSmallCover_(u) { return /[/:]h:150\b|[/:]w:150\b|-150\.|uri150/.test(String(u)); }
+
+/** Fetch one release from Discogs; add its tracks if it has none yet, and store its cover. */
+function loadRelease(sheetRow, album) {
+  const lock = LockService.getDocumentLock();
+  lock.waitLock(30000);
+  try {
+    const ss = SpreadsheetApp.getActive();
+    const albums = ss.getSheetByName(SH.ALBUMS);
+    const tracks = ss.getSheetByName(SH.TRACKS);
+    const id = String(album[COL.ID - 1]);
+    const haveTracks = tracksFor(id).length > 0;
+
+    const data = discogsRelease(id);
+    if (!data) { if (!haveTracks) albums.getRange(sheetRow, COL.STATUS).setValue('error - retry later'); return; }
+
+    if (data.genres || data.styles) {
+      albums.getRange(sheetRow, COL.GENRE, 1, 2).setValues([[(data.genres || []).join(', '), (data.styles || []).join(', ')]]);
+    }
+    const img = (data.images || [])[0];
+    albums.getRange(sheetRow, COL.COVER).setValue(img ? (img.uri || img.resource_url || img.uri150) : (data.cover_image || data.thumb || 'none'));
+
+    const raw = [];
+    (data.tracklist || []).forEach(t => {
+      if (t.type_ === 'heading') return;
+      const ta = artistString_(t.artists);
+      if (t.type_ === 'index' && t.sub_tracks && t.sub_tracks.length) {
+        t.sub_tracks.forEach(s => raw.push({ pos: s.position || '', title: s.title || '', artist: artistString_(s.artists) || ta }));
+      } else {
+        raw.push({ pos: t.position || '', title: t.title || '', artist: ta });
+      }
+    });
+    const multi = isMulti_(album[0], album[3]);
+
+    if (haveTracks) {
+      // fill in track artists for splits / compilations loaded before v7
+      if (multi) {
+        const have = tracksFor(id), byTitle = {};
+        raw.forEach(t => { const k = normTitle(t.title); if (t.artist && !byTitle[k]) byTitle[k] = t.artist; });
+        have.forEach(t => {
+          const a = byTitle[normTitle(t.title)];
+          if (a) tracks.getRange(t.row, T_ARTIST).setValue(a);
+        });
+      }
+      albums.getRange(sheetRow, COL.STATUS).setValue('loaded');
+      albums.getRange(sheetRow, COL.TA_DONE).setValue(multi ? 'yes' : 'n/a');
+      SpreadsheetApp.flush();
+      return;
+    }
+
+    const kept = dedupeTracks(raw);
+    const list = kept.map(t => [album[0], album[1], id, t.pos, t.title, '']);
+
+    if (list.length) {
+      const at = lastTrackRow(tracks) + 1;
+      if (at + list.length - 1 > tracks.getMaxRows()) tracks.insertRowsAfter(tracks.getMaxRows(), at + list.length - 1 - tracks.getMaxRows());
+      tracks.getRange(at, 4, list.length, 1).setNumberFormat('@');
+      tracks.getRange(at, 1, list.length, 6).setValues(list);
+      if (multi) tracks.getRange(at, T_ARTIST, list.length, 1).setValues(kept.map(t => [t.artist || '']));
+    }
+    albums.getRange(sheetRow, COL.TA_DONE).setValue(multi ? 'yes' : 'n/a');
+    albums.getRange(sheetRow, COL.STATUS).setValue(list.length ? 'loaded' : 'none on Discogs');
+    SpreadsheetApp.flush();          // make the rows visible before the next run checks for them
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function discogsRelease(id) {
+  const token = PropertiesService.getUserProperties().getProperty('DISCOGS_TOKEN');
+  const headers = { 'User-Agent': 'AlbumReviewsSheet/3.0' };
+  if (token) headers.Authorization = 'Discogs token=' + token;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = UrlFetchApp.fetch('https://api.discogs.com/releases/' + encodeURIComponent(id),
+      { headers: headers, muteHttpExceptions: true });
+    const code = res.getResponseCode();
+    if (code === 200) return JSON.parse(res.getContentText());
+    if (code === 429) { Utilities.sleep(30000); continue; }
+    if (code === 404) return { tracklist: [] };
+    Utilities.sleep(3000);
+  }
+  return null;
+}
+
+/* ================================================================ Discogs collection sync */
+
+function syncCollectionMenu() {
+  try {
+    const r = syncCollection();
+    SpreadsheetApp.getActive().toast(r.message, 'Album Reviews', 12);
+  } catch (err) {
+    SpreadsheetApp.getUi().alert(String(err.message || err));
+  }
+}
+
+function dailySync() { try { syncCollection(); } catch (err) { console.log(err); } }
+
+function ensureDailySync_() {
+  if (!PropertiesService.getUserProperties().getProperty('DISCOGS_USER')) return;
+  if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'dailySync')) {
+    ScriptApp.newTrigger('dailySync').timeBased().everyDays(1).atHour(4).create();
+  }
+}
+
+/** Adds records that are in your Discogs collection but not in the sheet yet. Never deletes anything. */
+function syncCollection() {
+  const props = PropertiesService.getUserProperties();
+  const user = props.getProperty('DISCOGS_USER');
+  if (!user) throw new Error('Set your Discogs username first: in the sheet, Album Reviews > Discogs username & token.');
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(30000)) throw new Error('A sync is already running. Try again in a minute.');
+  try {
+    const u = encodeURIComponent(user);
+    const pause = props.getProperty('DISCOGS_TOKEN') ? 1100 : 2500;
+    const folders = {};
+    (discogsGet_('/users/' + u + '/collection/folders').folders || []).forEach(f => folders[f.id] = f.name);
+
+    const items = [];
+    let page = 1, pages = 1;
+    do {
+      const d = discogsGet_('/users/' + u + '/collection/folders/0/releases?per_page=100&sort=added&sort_order=asc&page=' + page);
+      (d.releases || []).forEach(x => items.push(x));
+      pages = (d.pagination && d.pagination.pages) || 1;
+      page++;
+      if (page <= pages) Utilities.sleep(pause);
+    } while (page <= pages);
+
+    const albums = SpreadsheetApp.getActive().getSheetByName(SH.ALBUMS);
+    const last = lastDataRow_(albums, COL.ID);
+    const vals = last > 1 ? albums.getRange(2, 1, last - 1, COL.ID).getValues() : [];
+    const have = {}, labels = new Set();
+    vals.forEach(r => { const id = String(r[5]); have[id] = (have[id] || 0) + 1; labels.add(r[0] + '\u0001' + r[1]); });
+
+    const add = [], genreOf = {};
+    items.forEach(it => {
+      const id = String(it.id);
+      const bi = it.basic_information || {};
+      genreOf[id] = [(bi.genres || []).join(', '), (bi.styles || []).join(', ')];
+      if (have[id] > 0) { have[id]--; return; }
+      const b = it.basic_information || {};
+      const artist = artistString_(b.artists);
+      const folder = folders[it.folder_id] || 'Uncategorized';
+      const title = uniqueTitle_(labels, artist, String(b.title || '').trim(), folder);
+      add.push([artist, title, b.year ? b.year : '', folder, formatString_(b.formats), Number(id), genreOf[id]]);
+    });
+    // fill Genre / Style for records already in the sheet
+    if (last > 1) {
+      const gs = albums.getRange(2, COL.GENRE, last - 1, 2).getValues();
+      let changed = 0;
+      vals.forEach((r, i) => {
+        const g = genreOf[String(r[5])];
+        if (g && (gs[i][0] !== g[0] || gs[i][1] !== g[1]) && (g[0] || g[1])) { gs[i] = g; changed++; }
+      });
+      if (changed) albums.getRange(2, COL.GENRE, last - 1, 2).setValues(gs);
+    }
+    const missing = Object.keys(have).reduce((s, k) => s + Math.max(have[k], 0), 0);
+
+    if (add.length) {
+      const at = last + 1;
+      if (at + add.length - 1 > albums.getMaxRows()) albums.insertRowsAfter(albums.getMaxRows(), at + add.length - 1 - albums.getMaxRows());
+      albums.getRange(at, 1, add.length, 6).setValues(add.map(r => r.slice(0, 6)));
+      albums.getRange(at, COL.GENRE, add.length, 2).setValues(add.map(r => r[6]));
+      albums.getRange(at, COL.BANDS, add.length, 1).setValues(add.map(r => [defaultBands_(r[0], r[1], r[3]).join(' / ')]));
+      SpreadsheetApp.flush();
+      buildBands();
+      if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'fetchTracklists')) {
+        ScriptApp.newTrigger('fetchTracklists').timeBased().after(60 * 1000).create();
+      }
+    }
+    const message = add.length
+      ? 'Added ' + add.length + ' new record' + (add.length === 1 ? '' : 's') + ' from Discogs. Track lists load in the background.'
+      : 'Up to date with Discogs.';
+    return { added: add.length, addedTitles: add.slice(0, 10).map(r => r[0] + ' - ' + r[1]), notOnDiscogs: missing, message: message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Builds "Artist / Artist" the way the Discogs CSV export does, without "(2)" suffixes. */
+function artistString_(artists) {
+  artists = artists || [];
+  let out = '';
+  artists.forEach((a, i) => {
+    out += String(a.name || '').replace(/\s*\(\d+\)$/, '').trim();
+    if (i < artists.length - 1) {
+      const j = String(a.join || ',').trim();
+      out += j === ',' || j === '' ? ', ' : ' ' + j + ' ';
+    }
+  });
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function formatString_(formats) {
+  return (formats || []).map(f => {
+    const q = Number(f.qty) > 1 ? f.qty + 'x' : '';
+    return [q + (f.name || '')].concat(f.descriptions || []).concat(f.text ? [f.text] : []).join(', ');
+  }).join(' + ');
+}
+
+function uniqueTitle_(labels, artist, title, folder) {
+  let t = title;
+  if (labels.has(artist + '\u0001' + t)) {
+    t = title + ' [' + folder + ']';
+    let n = 2;
+    while (labels.has(artist + '\u0001' + t)) t = title + ' [' + folder + '] #' + (n++);
+  }
+  labels.add(artist + '\u0001' + t);
+  return t;
+}
+
+function discogsGet_(path) {
+  const token = PropertiesService.getUserProperties().getProperty('DISCOGS_TOKEN');
+  const headers = { 'User-Agent': 'AlbumReviewsSheet/3.0' };
+  if (token) headers.Authorization = 'Discogs token=' + token;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = UrlFetchApp.fetch('https://api.discogs.com' + path, { headers: headers, muteHttpExceptions: true });
+    const code = res.getResponseCode();
+    if (code === 200) return JSON.parse(res.getContentText());
+    if (code === 429) { Utilities.sleep(30000); continue; }
+    if (code === 401 || code === 403) throw new Error('Discogs says this collection is private. Add a token: Album Reviews > Discogs username & token.');
+    if (code === 404) throw new Error('Discogs could not find that username. Check it under Album Reviews > Discogs username & token.');
+    Utilities.sleep(3000);
+  }
+  throw new Error('Discogs did not respond. Try again later.');
+}
+
+/* ================================================================ duplicates */
+
+const GENERIC_TITLES = /^(untitled|intro|outro|interlude|hidden track|silence|bonus track|\?+|-+)$/;
+
+function normTitle(t) {
+  return String(t).toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+/**
+ * Drop repeats inside one release: the same song listed again for the CD / download copy,
+ * or the whole list loaded twice. Keeps the first copy. Generic titles ("Untitled", "Intro")
+ * are only dropped when the same position repeats too.
+ */
+function dedupeTracks(list) {
+  const seen = new Set(), firstMedium = {};
+  return list.filter(t => {
+    const k = normTitle(t.title), pos = String(t.pos).trim().toUpperCase(), med = medium(pos);
+    if (GENERIC_TITLES.test(k) || !k) {
+      const g = k + '#' + pos;
+      if (seen.has(g)) return false;                          // exact repeat
+      if (firstMedium[k] !== undefined && firstMedium[k] !== med) return false;   // same filler on the CD copy
+      if (firstMedium[k] === undefined) firstMedium[k] = med;
+      seen.add(g); return true;
+    }
+    if (seen.has(k)) return false;
+    seen.add(k); return true;
+  });
+}
+
+/** "A1", "B12" -> vinyl; "CD-3", "CD1-3" -> "CD"; "1-3" -> "1-"; "7" -> "" */
+function medium(pos) {
+  if (/^[A-Z]{1,2}\d*[A-Z]?$/.test(pos)) return 'vinyl';
+  return pos.replace(/\d+[A-Z]?$/, '').replace(/[-.\s]+$/, '').replace(/\d+$/, '');
+}
+
+/** Rewrites the Tracks tab without duplicate tracks. A score on a dropped copy moves to the kept one. */
+function cleanUpDuplicates() {
+  const lock = LockService.getDocumentLock();
+  lock.waitLock(60000);
+  try {
+    const ss = SpreadsheetApp.getActive();
+    const tracks = ss.getSheetByName(SH.TRACKS);
+    const n = tracks.getMaxRows() - 1;
+    if (n < 1) return;
+    const all6 = tracks.getRange(2, 1, n, 6).getValues(), allH = tracks.getRange(2, T_ARTIST, n, 1).getValues();
+    const rows = all6.map((r, i) => { r.ta = allH[i][0]; return r; }).filter(r => String(r[2]) !== '');   // also closes the gaps
+
+    const order = [], byId = {};
+    rows.forEach(r => {
+      const id = String(r[2]);
+      if (!byId[id]) { byId[id] = []; order.push(id); }
+      byId[id].push(r);
+    });
+
+    const out = [];
+    order.forEach(id => {
+      const group = byId[id];
+      const items = group.map(r => ({ pos: r[3], title: r[4], row: r }));
+      const kept = dedupeTracks(items);
+      const keptRows = kept.map(k => k.row);
+      // carry scores from dropped copies
+      group.forEach(r => {
+        if (keptRows.includes(r) || r[5] === '') return;
+        const k = normTitle(r[4]);
+        const target = keptRows.find(x => normTitle(x[4]) === k && x[5] === '');
+        if (target) target[5] = r[5];
+      });
+      keptRows.forEach(r => out.push(r));
+    });
+
+    const removed = rows.length - out.length;
+    tracks.getRange(2, 1, n, 6).clearContent();
+    tracks.getRange(2, T_ARTIST, n, 1).clearContent();
+    if (out.length) {
+      tracks.getRange(2, 4, out.length, 1).setNumberFormat('@');
+      tracks.getRange(2, 1, out.length, 6).setValues(out.map(r => r.slice(0, 6)));
+      tracks.getRange(2, T_ARTIST, out.length, 1).setValues(out.map(r => [r.ta || '']));
+    }
+    if (n > out.length) tracks.deleteRows(out.length + 2, n - out.length);
+    SpreadsheetApp.flush();
+    ss.toast(`Removed ${removed} duplicate track rows.`, 'Album Reviews', 10);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ================================================================ styling */
+
+function setGradient(sh, range) {
+  const rules = sh.getConditionalFormatRules().filter(r =>
+    !r.getRanges().some(x => x.getA1Notation() === range.getA1Notation()));
+  rules.push(SpreadsheetApp.newConditionalFormatRule()
+    .setGradientMinpointWithValue(RED, SpreadsheetApp.InterpolationType.NUMBER, '0')
+    .setGradientMidpointWithValue(YELLOW, SpreadsheetApp.InterpolationType.NUMBER, '0.5')
+    .setGradientMaxpointWithValue(GREEN, SpreadsheetApp.InterpolationType.NUMBER, '1')
+    .setRanges([range]).build());
+  sh.setConditionalFormatRules(rules);
+}
+
+function setTrackColors(sh) {
+  const r = sh.getRange('F2:F');
+  const mk = (f, c) => SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(f)
+    .setBackground(c).setRanges([r]).build();
+  sh.setConditionalFormatRules([
+    mk('=AND($F2<>"",VALUE($F2)=0)', '#ef9a9a'),
+    mk('=AND($F2<>"",VALUE($F2)=0.5)', '#fff59d'),
+    mk('=AND($F2<>"",VALUE($F2)=1)', '#a5d6a7')
+  ]);
+}
+
+function styleHeader(sh, cols) {
+  sh.getRange(1, 1, 1, cols).setFontWeight('bold').setBackground('#263238').setFontColor('#ffffff');
+  sh.setFrozenRows(1);
+}
