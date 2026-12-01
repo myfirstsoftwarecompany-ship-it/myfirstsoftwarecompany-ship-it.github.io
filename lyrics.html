@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Lyrics</title>
+<base target="_blank">
+<style>
+  html, body { margin: 0; background: #fff; color: #111; font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
+  body { padding: 4px 6px 12px; }
+  a { color: #111; }
+  .wait { color: #666; padding: 16px 4px; }
+</style>
+</head>
+<body>
+<!-- Shows Genius's own official lyrics embed for one song. Used inside the Album Reviews app's lyrics pop-up. -->
+<script>
+  (function () {
+    var q = new URLSearchParams(location.search);
+    var id = String(parseInt(q.get('id'), 10) || '');
+    var url = q.get('url') || '';
+    if (!/^https:\/\/genius\.com\/[\w\-\/%.]+$/.test(url)) url = 'https://genius.com';
+    if (!id) { document.write('<p class="wait">No song selected.</p>'); return; }
+    document.write('<div id="rg_embed_link_' + id + '" class="rg_embed_link wait" data-song-id="' + id + '">' +
+      'Loading lyrics from <a href="' + url + '">Genius</a>…</div>');
+    document.write('<script crossorigin src="https://genius.com/songs/' + id + '/embed.js"><\/script>');
+  })();
+</script>
+</body>
+</html>

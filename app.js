@@ -1,7 +1,7 @@
 /* Album Reviews - phone app. Talks to the Google Sheet through its Apps Script web app. */
 'use strict';
 
-const APP_VERSION = '6.0.0';
+const APP_VERSION = '7.0.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sortKey = s => s.toLowerCase().replace(/^the\s+/, '');
@@ -16,12 +16,12 @@ const THUMBS = [
 ];
 const thumb = (v, extra) => { const t = THUMBS.find(x => x.v === v); return `<svg viewBox="0 0 24 24" class="th ${t.cls} ${extra || ''}" style="color:${t.color}" aria-hidden="true"><path d="${THUMB_PATH}"/></svg>`; };
 const thumbName = v => (THUMBS.find(x => x.v === v) || {}).name || 'No score';
-function thumbCounts(a) {
-  const c = { 0: 0, 0.5: 0, 1: 0 };
-  (S.tracks[a.id] || []).forEach(t => { if (t.score !== '') c[t.score]++; });
+function thumbCounts(a, idx) {
+  const c = { 0: 0, 0.5: 0, 1: 0 }, tr = S.tracks[a.id] || [];
+  (idx ? idx.map(i => tr[i]) : tr).forEach(t => { if (t && t.score !== '') c[t.score]++; });
   return c;
 }
-const countsHtml = a => { const c = thumbCounts(a); return `<span class="counts">${[1, 0.5, 0].map(v => `<span>${thumb(v)}${c[v]}</span>`).join('')}</span>`; };
+const countsHtml = (a, idx) => { const c = thumbCounts(a, idx); return `<span class="counts">${[1, 0.5, 0].map(v => `<span>${thumb(v)}${c[v]}</span>`).join('')}</span>`; };
 
 /* ================================================================ local storage */
 
@@ -105,14 +105,18 @@ const S = {
   queue: LS.get('queue', []), history: LS.get('history', []),
   folder: LS.get('folder', 'All'), sort: LS.get('sort', 'az'), q: '',
   online: navigator.onLine, flushing: false, loading: false, lastError: '',
-  nextPick: null, bandLimit: 120, credits: {}, lyrics: {}, taste: LS.get('taste', 'decade'), tasteAll: false
+  nextPick: null, bandLimit: 120, status: LS.get('status', 'all'), credits: {}, lyrics: {}, taste: LS.get('taste', 'decade'), tasteAll: false
 };
+
+const isComp = a => a.comp != null ? !!a.comp : (/comp(il|li)ation|^comps?$/i.test(String(a.folder || '').trim()) || /^various\b/i.test(String(a.artist || '').trim()));
+const isSplit = a => !isComp(a) && a.bands.length > 1;
 
 function index() {
   S.byRow = new Map(S.albums.map(a => [a.row, a]));
   S.byBand = {};
   S.albums.forEach(a => {
-    a.bands.forEach(b => (S.byBand[b] = S.byBand[b] || []).push(a));
+    a.lib = isComp(a) ? [a.title] : a.bands;          // a compilation gets one page, named after itself
+    a.lib.forEach(b => (S.byBand[b] = S.byBand[b] || []).push(a));
     recount(a);
   });
   Object.values(S.byBand).forEach(l => l.sort((x, y) => (x.year || '9999').localeCompare(y.year || '9999') || x.title.localeCompare(y.title)));
@@ -130,7 +134,7 @@ function load(snap) {
   S.albums = snap.albums || [];
   S.tracks = {};
   Object.keys(snap.tracks || {}).forEach(id => {
-    S.tracks[id] = snap.tracks[id].map(r => Array.isArray(r) ? { row: r[0], pos: r[1], title: r[2], score: r[3] === '' ? '' : Number(r[3]) } : r);
+    S.tracks[id] = snap.tracks[id].map(r => Array.isArray(r) ? { row: r[0], pos: r[1], title: r[2], score: r[3] === '' ? '' : Number(r[3]), artist: r[4] || '' } : r);
   });
   S.at = snap.at || 0;
   S.queue.forEach(op => {
@@ -146,7 +150,7 @@ function saveSnapshot() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     const tracks = {};
-    Object.keys(S.tracks).forEach(id => tracks[id] = S.tracks[id].map(t => [t.row, t.pos, t.title, t.score]));
+    Object.keys(S.tracks).forEach(id => tracks[id] = S.tracks[id].map(t => t.artist ? [t.row, t.pos, t.title, t.score, t.artist] : [t.row, t.pos, t.title, t.score]));
     IDB.set('snapshot', { albums: S.albums.map(({ n, rated, sum, ...a }) => a), tracks, at: S.at }).catch(() => {});
   }, 800);
 }
@@ -174,8 +178,29 @@ async function refresh(silent) {
 /* ================================================================ scores + offline queue */
 
 const albumScore = a => a.rated > 0 && a.n > 0 ? a.sum / a.n : null;
+
+/** indexes of the tracks this band played on a split, or null when the whole record applies */
+function sideIdx(a, band) {
+  if (!band || !isSplit(a)) return null;
+  const tr = S.tracks[a.id] || [];
+  if (!tr.some(t => t.artist)) return null;               // track artists not loaded yet
+  const nb = normName(band), idx = [];
+  tr.forEach((t, i) => { const na = normName(t.artist); if (na && (na === nb || (nb.length > 3 && na.includes(nb)) || (na.length > 3 && nb.includes(na)))) idx.push(i); });
+  return idx.length && idx.length < tr.length ? idx : null;
+}
+function statsFor(a, band) {
+  const idx = sideIdx(a, band);
+  if (!idx) return { n: a.n, rated: a.rated, sum: a.sum, idx: null };
+  const tr = S.tracks[a.id], st = { n: idx.length, rated: 0, sum: 0, idx };
+  idx.forEach(i => { if (tr[i].score !== '') { st.rated++; st.sum += tr[i].score; } });
+  return st;
+}
+const scoreOf = st => st.rated > 0 && st.n > 0 ? st.sum / st.n : null;
+const albumScoreFor = (a, band) => scoreOf(statsFor(a, band));
+const normName = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the\s+/, '').trim();
+
 function bandScore(b) {
-  const xs = (S.byBand[b] || []).map(albumScore).filter(x => x !== null);
+  const xs = (S.byBand[b] || []).map(a => albumScoreFor(a, b)).filter(x => x !== null);
   return xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null;
 }
 
@@ -260,6 +285,18 @@ function ring(p, cls, label) {
 function cover(a, eager) {
   return `<div class="cover">${a.cover ? `<img src="${esc(a.cover)}" alt="" referrerpolicy="no-referrer" decoding="async" ${eager ? '' : 'loading="lazy"'} onload="this.classList.add('ld')" onerror="this.remove()">` : ''}<div class="ph"></div></div>`;
 }
+const STATUS = { all: 'Any status', todo: 'To review', progress: 'In progress', done: 'Reviewed', banger: 'Certified Bangers', sell: 'Sell pile' };
+function statusOk(a) {
+  switch (S.status) {
+    case 'todo': return a.rated === 0;
+    case 'progress': return a.rated > 0 && a.rated < a.n;
+    case 'done': return a.n > 0 && a.rated === a.n;
+    case 'banger': return award(a) === 'banger';
+    case 'sell': return award(a) === 'sell';
+    default: return true;
+  }
+}
+const shown = a => inFolder(a) && statusOk(a);
 function inFolder(a) {
   if (S.folder === 'All') return true;
   if (S.folder === 'Splits') return /split/i.test(a.folder);
@@ -287,6 +324,7 @@ function go(r, replace) {
   render(true);
 }
 window.addEventListener('popstate', e => {
+  if (SP.el && !SP.el.hidden) { SP.el.hidden = true; document.body.style.overflow = ''; }
   route = e.state || { tab: 'home' };
   render(false);
   window.scrollTo(0, route.y || 0);
@@ -394,6 +432,7 @@ function renderHome(v) {
     </div>
 
     <div id="taste">${tasteCard()}</div>
+    ${awardsCard()}
     ${cont.length ? `<div class="card list"><h2>Pick up where you left off</h2>${cont.map(a => item(a, `${a.rated} of ${a.n} scored`)).join('')}</div>` : ''}
     ${topAlbums.length ? `<div class="card list"><h2>Top albums</h2>${topAlbums.map((a, i) => item(a, a.bands.join(' / '), i + 1)).join('')}</div>` : ''}
     ${topBands.length ? `<div class="card list"><h2>Top bands</h2>${topBands.map((b, i) => `
@@ -432,6 +471,14 @@ function tasteCard() {
   }
   return `<div class="card"><div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 style="margin:0">Your taste by</h2><div class="seg2">${tabs}</div></div>${body}</div>`;
 }
+function awardsCard() {
+  const bangers = S.albums.filter(a => award(a) === 'banger').sort((x, y) => albumScore(y) - albumScore(x));
+  const sells = S.albums.filter(a => award(a) === 'sell').sort((x, y) => albumScore(x) - albumScore(y));
+  if (!bangers.length && !sells.length) return '';
+  const row = (k, list, sub) => list.length ? `<div class="awrow"><div class="awh">${sealSvg(k, 40)}<div><b>${sealTitle(k)}</b><div class="muted small">${list.length} album${list.length === 1 ? '' : 's'}</div></div></div>
+    <div class="list">${list.slice(0, 5).map(a => item(a, a.bands.join(' / '))).join('')}</div>${list.length > 5 ? `<div class="muted small" style="margin-top:6px">+ ${list.length - 5} more</div>` : ''}</div>` : '';
+  return `<div class="card"><h2>Awards</h2>${row('banger', bangers)}${row('sell', sells)}</div>`;
+}
 function item(a, sub, rank) {
   return `<button class="item" style="width:100%;text-align:left" data-open="${a.row}">${rank ? `<span class="rank">${rank}</span>` : ''}${cover(a)}
     <span class="grow"><span class="ellip" style="display:block;font-weight:600">${esc(a.title)}</span><span class="muted small ellip" style="display:block">${esc(sub)}</span></span>${pill(albumScore(a))}</button>`;
@@ -464,14 +511,21 @@ function renderLibrary(v) {
 
   v.innerHTML = `
     <div class="chips" id="chips">${opts.map(([f, n]) => `<button class="chip${S.folder === f ? ' on' : ''}" data-f="${esc(f)}">${esc(folderLabel(f))}<small>${n}</small></button>`).join('')}</div>
-    <div class="searchrow"><input id="q" type="search" placeholder="Search bands or albums" value="${esc(S.q)}" enterkeyhint="search">
+    <div class="chips st" id="stchips">${Object.keys(STATUS).map(k => `<button class="chip${S.status === k ? ' on' : ''}" data-st="${k}">${k === 'banger' || k === 'sell' ? sealSvg(k, 16) + ' ' : ''}${esc(STATUS[k])}</button>`).join('')}</div>
+    <div class="searchrow"><input id="q" type="search" placeholder="Search bands, albums or songs" value="${esc(S.q)}" enterkeyhint="search">
       <select id="sort"><option value="az">A–Z</option><option value="hi">Top rated</option><option value="lo">Lowest</option><option value="todo">To review</option></select></div>
     <div id="bandList"></div>`;
   $('#sort').value = S.sort;
   $('#chips').onclick = e => {
     const b = e.target.closest('.chip'); if (!b) return;
     S.folder = b.dataset.f; LS.set('folder', S.folder); S.bandLimit = 120;
-    document.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c === b));
+    document.querySelectorAll('#chips .chip').forEach(c => c.classList.toggle('on', c === b));
+    bandList();
+  };
+  $('#stchips').onclick = e => {
+    const b = e.target.closest('.chip'); if (!b) return;
+    S.status = b.dataset.st; LS.set('status', S.status); S.bandLimit = 120;
+    document.querySelectorAll('#stchips .chip').forEach(c => c.classList.toggle('on', c === b));
     bandList();
   };
   const chipOn = document.querySelector('.chip.on'); if (chipOn) chipOn.scrollIntoView({ inline: 'center', block: 'nearest' });
@@ -484,7 +538,7 @@ function bandList() {
   const q = S.q.trim().toLowerCase();
   const az = (a, b) => sortKey(a).localeCompare(sortKey(b));
   let list = Object.keys(S.byBand).filter(b => {
-    const al = S.byBand[b].filter(inFolder);
+    const al = S.byBand[b].filter(shown);
     if (!al.length) return false;
     return !q || b.toLowerCase().includes(q) || al.some(a => a.title.toLowerCase().includes(q));
   });
@@ -497,13 +551,30 @@ function bandList() {
     return (S.sort === 'hi' ? y - x : x - y) || az(a, b);
   });
   const el = $('#bandList');
-  if (!list.length) { el.innerHTML = '<div class="empty">No matches.</div>'; return; }
-  el.innerHTML = list.slice(0, S.bandLimit).map(b => {
-    const al = S.byBand[b].filter(inFolder), rev = S.byBand[b].filter(a => a.rated > 0).length;
+  const songs = songMatches(q);
+  const songHtml = songs.length ? `<div class="sech">Songs</div>${songs.map(m => `<button class="item song" style="width:100%;text-align:left" data-song="${m.a.row}:${m.i}">${cover(m.a)}
+      <span class="grow"><span class="ellip" style="display:block;font-weight:600">${esc(m.t.title)}</span>
+      <span class="muted small ellip" style="display:block">${esc(m.t.pos)} \u00b7 ${esc(m.a.title)} \u00b7 ${esc(m.a.bands.join(' / '))}</span></span>
+      ${m.t.score === '' ? '' : thumb(m.t.score)}</button>`).join('')}${list.length ? '<div class="sech">Bands</div>' : ''}` : '';
+  if (!list.length && !songs.length) { el.innerHTML = '<div class="empty">No matches.</div>'; return; }
+  el.innerHTML = songHtml + list.slice(0, S.bandLimit).map(b => {
+    const al = S.byBand[b].filter(shown), rev = S.byBand[b].filter(a => a.rated > 0).length;
     return `<button class="band" data-band="${esc(b)}"><span class="grow"><span class="ellip" style="display:block">${esc(b)}</span>
       <span class="sub">${al.length} release${al.length === 1 ? '' : 's'} · ${rev} reviewed</span></span>${pill(bandScore(b))}</button>`;
   }).join('') + (list.length > S.bandLimit ? `<button class="btn more" id="more">Show ${fmtN(list.length - S.bandLimit)} more</button>` : '');
   const m = $('#more'); if (m) m.onclick = () => { S.bandLimit += 300; bandList(); };
+}
+
+/** songs whose title contains the search, across every loaded track list */
+function songMatches(q) {
+  if (q.length < 3) return [];
+  const out = [];
+  for (const a of S.albums) {
+    if (!shown(a)) continue;
+    (S.tracks[a.id] || []).forEach((t, i) => { if (out.length < 25 && t.title.toLowerCase().includes(q)) out.push({ a, i, t }); });
+    if (out.length >= 25) break;
+  }
+  return out;
 }
 
 /* ================================================================ band */
@@ -512,43 +583,54 @@ function renderBand(v) {
   const b = route.band, all = S.byBand[b];
   if (!all) { v.innerHTML = '<div class="empty">Band not found.</div>'; return; }
   $('#title').textContent = b;
-  const al = all.filter(inFolder), shown = al.length ? al : all;
+  const al = all.filter(shown), list = al.length ? al : all;
   const rev = all.filter(a => a.rated > 0).length;
+  const comp = all.length === 1 && isComp(all[0]) && all[0].title === b;
   v.innerHTML = `
     <div class="bhead">${ring(bandScore(b), 'l')}<div class="grow"><h2>${esc(b)}</h2>
-      <div class="muted small">${all.length} release${all.length === 1 ? '' : 's'} · ${rev} reviewed${al.length && al.length < all.length ? ' · showing ' + esc(folderLabel(S.folder)) : ''}</div></div></div>
-    <div class="grid">${shown.map(a => acard(a, b)).join('')}</div>`;
+      <div class="muted small">${comp ? 'Compilation' + (all[0].bands.length > 1 ? ` \u00b7 ${all[0].bands.length} artists` : '') : `${all.length} release${all.length === 1 ? '' : 's'} \u00b7 ${rev} reviewed`}${al.length && al.length < all.length ? ' \u00b7 filtered' : ''}</div></div></div>
+    <div class="grid">${list.map(a => acard(a, b)).join('')}</div>`;
 }
 function acard(a, band) {
-  const p = albumScore(a), others = a.bands.filter(x => x !== band);
+  const st = statsFor(a, band), p = scoreOf(st), k = award(a, band);
+  const others = isComp(a) ? [] : a.bands.filter(x => x !== band);
+  const sub = isComp(a) ? (a.bands.length > 1 ? `${a.bands.length} artists` : 'Compilation')
+    : others.length ? (st.idx ? `Split w/ ${others.join(', ')} \u00b7 ${st.n} of ${a.n} songs` : 'w/ ' + others.join(', ')) : '';
   return `<button class="acard" data-open="${a.row}">
-    <div style="position:relative">${cover(a)}<span class="badge">${esc(a.folder)}</span><span class="pct">${pill(p)}</span></div>
+    <div style="position:relative">${cover(a)}<span class="badge">${esc(a.folder)}</span><span class="pct">${pill(p)}</span>${k ? `<span class="cseal">${sealSvg(k, 46)}</span>` : ''}</div>
     <div class="info"><div class="t">${esc(a.title)}</div>
-      <div class="y ellip">${esc(a.year || '')}${others.length ? ' · w/ ' + esc(others.join(', ')) : ''}</div>
-      <div class="bar"><i style="width:${a.n ? a.rated / a.n * 100 : 0}%;background:${p === null ? '#555' : scoreColor(p)}"></i></div></div></button>`;
+      <div class="y ellip">${esc([a.year, sub].filter(Boolean).join(' \u00b7 '))}</div>
+      <div class="bar"><i style="width:${st.n ? st.rated / st.n * 100 : 0}%;background:${p === null ? '#555' : scoreColor(p)}"></i></div></div></button>`;
 }
 
 /* ================================================================ album */
+
+/** On a split opened from one band's page, only that band's songs are shown (unless "Show all" is tapped). */
+const viewBand = a => route.band && !route.all && sideIdx(a, route.band) ? route.band : null;
 
 function renderAlbum(v) {
   const a = S.byRow.get(route.album);
   if (!a) { v.innerHTML = '<div class="empty">Album not found. Try refreshing.</div>'; return; }
   $('#title').textContent = a.title;
   const tracks = S.tracks[a.id];
+  const vb = viewBand(a), st = statsFor(a, vb);
   v.innerHTML = `
-    <div class="ahead">${cover(a, true)}
+    <div class="ahead"><div class="cwrap">${cover(a, true)}<div id="aseal">${award(a, vb) ? `<button class="sealbtn big" data-seal="${award(a, vb)}">${sealSvg(award(a, vb), 104)}</button>` : ''}</div></div>
       <div class="row"><div class="grow"><h2>${esc(a.title)}</h2>
-        <div class="meta">${a.bands.map(b => `<button data-band="${esc(b)}" style="text-decoration:underline;text-underline-offset:3px">${esc(b)}</button>`).join(' / ')}</div>
+        <div class="meta">${(isComp(a) ? ['Compilation'] : []).concat(a.bands.slice(0, isComp(a) ? 0 : 99).map(b => `<button data-band="${esc(b)}" style="text-decoration:underline;text-underline-offset:3px">${esc(b)}</button>`)).join(' / ')}</div>
         <div class="meta">${esc([a.year, a.folder, a.format].filter(Boolean).join(' · '))}</div>
         ${(a.styles && a.styles.length) || (a.genres && a.genres.length) ? `<div class="meta">${esc((a.styles && a.styles.length ? a.styles : a.genres).join(', '))}</div>` : ''}
+        <button class="btn sharebtn primary" data-spin="${a.row}"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 3a9 9 0 019 9"/></svg>Listen &amp; rate</button>
         <button class="btn sharebtn" data-share="${a.row}"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.2 10.8l7.6-4.4M8.2 13.2l7.6 4.4"/></svg>Share</button></div>
-        <div id="aring">${ring(albumScore(a), 'l')}</div></div>
+        <div id="aring">${ring(scoreOf(st), 'l')}</div></div>
+      ${st.idx ? `<div class="sidebar small"><span>${esc(vb)}\u2019s side \u00b7 ${st.n} of ${a.n} songs</span><button class="linkbtn" data-allsides>Show the whole split</button></div>`
+        : route.band && route.all && sideIdx(a, route.band) ? `<div class="sidebar small"><span>Whole split \u00b7 ${a.n} songs</span><button class="linkbtn" data-oneside>Only ${esc(route.band)}</button></div>` : ''}
       <div><div class="row small muted" style="justify-content:space-between;margin-bottom:6px"><span id="prog"></span>
-        <span id="acounts">${countsHtml(a)}</span></div>
+        <span id="acounts">${countsHtml(a, st.idx)}</span></div>
         <div class="bar"><i id="pbar"></i></div></div>
     </div>
-    <div class="tracks" id="tracks">${tracks ? trackRows(a, tracks) : `<div class="empty"><div class="spinner"></div>Getting the track list…</div>`}</div>
-    <div id="done">${a.n && a.rated === a.n ? doneCard(a) : ''}</div>
+    <div class="tracks" id="tracks">${tracks ? trackRows(a, tracks, st.idx) : `<div class="empty"><div class="spinner"></div>Getting the track list…</div>`}</div>
+    <div id="done">${st.n && st.rated === st.n ? doneCard(a) : ''}</div>
     <div class="card notes"><h2>Your notes</h2>
       <textarea id="note" rows="3" placeholder="Standout tracks, pressing quality, where you bought it…">${esc(a.note || '')}</textarea>
       <div class="muted small" id="noteState">Saved to the Notes column in your sheet.</div></div>
@@ -566,14 +648,16 @@ function renderAlbum(v) {
     if (el) { el.classList.add('hl'); setTimeout(() => el.scrollIntoView({ behavior: 'smooth', block: 'center' }), 250); }
   }
 }
-function trackRows(a, tracks) {
+function trackRows(a, tracks, idx) {
   if (!tracks.length) return '<div class="empty">Discogs has no track list for this release.<br>You can add tracks on the Tracks tab in the sheet.</div>';
-  return tracks.map((t, i) => trackRow(t, i)).join('');
+  const showArtist = isComp(a) || isSplit(a);
+  return (idx || tracks.map((t, i) => i)).map(i => trackRow(tracks[i], i, showArtist)).join('');
 }
-function trackRow(t, i) {
+function trackRow(t, i, showArtist) {
+  if (showArtist === undefined) { const a = S.byRow.get(route.album); showArtist = !!a && (isComp(a) || isSplit(a)); }
   const cls = t.score === '' ? '' : (t.score === 0 ? 'r0' : t.score === 0.5 ? 'r5' : 'r1') + ' scored';
   const on = x => t.score !== '' && t.score === x ? ' on' : '';
-  return `<div class="track ${cls}" data-i="${i}"><span class="pos">${esc(t.pos)}</span><span class="tt">${esc(t.title)}</span>
+  return `<div class="track ${cls}" data-i="${i}"><span class="pos">${esc(t.pos)}</span><span class="tt">${esc(t.title)}${showArtist && t.artist ? `<span class="ta">${esc(t.artist)}</span>` : ''}</span>
     <button class="lyr" data-lyr="${i}" aria-label="Lyrics for ${esc(t.title)}" title="Lyrics"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 10h16M4 14h10M4 18h7"/><path d="M18 13v6.2a1.8 1.8 0 11-1.6-1.8"/></svg></button>
     <span class="seg">${[0, 0.5, 1].map((v, k) => `<button class="s${['0', '5', '1'][k]}${on(v)}" data-v="${v}" aria-label="${thumbName(v)}" aria-pressed="${t.score === v}">${thumb(v)}</button>`).join('')}</span></div>`;
 }
@@ -581,7 +665,7 @@ async function loadTracks(a) {
   if (!navigator.onLine) { $('#tracks').innerHTML = '<div class="empty">This track list hasn’t been downloaded yet. Connect to the internet to load it.</div>'; return; }
   try {
     const r = await API.get('tracks', { id: a.id, row: a.row });
-    S.tracks[a.id] = r.tracks.map(t => ({ row: t.row, pos: String(t.pos), title: String(t.title), score: t.score === '' ? '' : Number(t.score) }));
+    S.tracks[a.id] = r.tracks.map(t => ({ row: t.row, pos: String(t.pos), title: String(t.title), score: t.score === '' ? '' : Number(t.score), artist: String(t.artist || '') }));
     if (r.cover) a.cover = r.cover;
     recount(a); saveSnapshot();
     if (route.album === a.row) render();
@@ -590,13 +674,14 @@ async function loadTracks(a) {
   }
 }
 function progress(a) {
-  const p = albumScore(a);
+  const vb = route.album === a.row ? viewBand(a) : null, st = statsFor(a, vb), p = scoreOf(st);
   const pr = $('#prog'); if (!pr) return;
-  pr.textContent = a.n ? `${a.rated} of ${a.n} tracks scored` : '';
-  $('#pbar').style.width = (a.n ? a.rated / a.n * 100 : 0) + '%';
+  pr.textContent = st.n ? `${st.rated} of ${st.n} tracks scored` : '';
+  $('#pbar').style.width = (st.n ? st.rated / st.n * 100 : 0) + '%';
   $('#pbar').style.background = p === null ? '#555' : scoreColor(p);
   $('#aring').innerHTML = ring(p, 'l');
-  const ac = $('#acounts'); if (ac) ac.innerHTML = countsHtml(a);
+  const ac = $('#acounts'); if (ac) ac.innerHTML = countsHtml(a, st.idx);
+  const as = $('#aseal'); if (as) { const k = award(a, vb); if ((as.dataset.k || '') !== (k || '')) { as.dataset.k = k || ''; as.innerHTML = k ? `<button class="sealbtn big pop" data-seal="${k}">${sealSvg(k, 104)}</button>` : ''; } }
 }
 
 /* ================================================================ settings */
@@ -654,7 +739,8 @@ function applyTap(a, i, value) {
   if (el && route.album === a.row) el.outerHTML = trackRow(t, i);
   if (route.album === a.row) {
     progress(a);
-    if (!(a.n && a.rated === a.n) && $('#done')) $('#done').innerHTML = '';
+    const st = statsFor(a, viewBand(a));
+    if (!(st.n && st.rated === st.n) && $('#done')) $('#done').innerHTML = '';
   }
 }
 
@@ -670,9 +756,11 @@ function scrollToNext(a, i) {
 }
 
 function doneCard(a) {
-  return `<div class="card done"><div class="row">${ring(albumScore(a), 'l')}
-      <div class="grow"><div style="font-size:19px;font-weight:800">Album finished</div>
-      <div class="muted small" style="margin:2px 0 8px">${a.n} tracks reviewed</div>${countsHtml(a)}</div></div>
+  const vb = route.album === a.row ? viewBand(a) : null, st = statsFor(a, vb), k = award(a, vb);
+  return `<div class="card done"><div class="row">${ring(scoreOf(st), 'l')}
+      <div class="grow"><div style="font-size:19px;font-weight:800">${k === 'banger' ? 'Certified Banger!' : k === 'sell' ? 'Time to sell this record' : vb ? 'Side finished' : 'Album finished'}</div>
+      <div class="muted small" style="margin:2px 0 8px">${st.n} tracks reviewed${vb ? ' \u00b7 ' + esc(vb) : ''}</div>${countsHtml(a, st.idx)}</div></div>
+    ${k ? `<div class="doneseal">${sealSvg(k, 132)}</div>` : ''}
     <div class="row" style="margin-top:14px;gap:8px"><button class="btn primary grow" data-next="${a.row}">Review next album</button>
       <button class="btn" data-share="${a.row}">Share</button></div></div>`;
 }
@@ -741,6 +829,12 @@ async function reviewImage(a) {
     g.fillStyle = '#f9a825'; g.beginPath(); g.arc(W / 2, cy + S0 / 2, S0 * .06, 0, 7); g.fill();
   }
   g.restore();
+  const k = award(a);
+  if (k) {
+    const sv = sealSvg(k, 240);
+    const simg = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(sv.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" ')));
+    if (simg) { const sw = 250, sh = sw * (k === 'banger' ? 134 : 120) / 120; g.drawImage(simg, cx + S0 - sw * .62, cy + S0 - sh * .62, sw, sh); }
+  }
 
   // title + band
   g.textAlign = 'center'; g.fillStyle = '#eceff3';
@@ -805,6 +899,66 @@ function wrap(g, text, x, y, max, lh, maxLines) {
   return lines;
 }
 
+/* ================================================================ award seals */
+
+const BANGER_AT = 0.98, SELL_BELOW = 0.5;
+/** 'banger' | 'sell' | null - only once every track on the album has a score */
+function award(a, band) {
+  if (!a) return null;
+  const st = statsFor(a, band);
+  if (!st.n || st.rated !== st.n) return null;
+  const p = scoreOf(st);
+  return p >= BANGER_AT ? 'banger' : p < SELL_BELOW ? 'sell' : null;
+}
+
+let sealSeq = 0;
+function sealSvg(kind, size) {
+  const id = 'sl' + (++sealSeq), C = 60, R = 50;
+  const pt = (ang, r) => [C + r * Math.cos(ang * Math.PI / 180), C + r * Math.sin(ang * Math.PI / 180)];
+  // scalloped rim
+  let rim = '';
+  for (let k = 0; k < 64; k++) { const [x, y] = pt(k * 360 / 64, k % 2 ? R - 3.5 : R + 1.5); rim += (k ? 'L' : 'M') + x.toFixed(2) + ' ' + y.toFixed(2); }
+  rim += 'Z';
+  const gold = kind === 'banger';
+  const ring = `M ${C} ${C} m -37 0 a 37 37 0 1 1 74 0 a 37 37 0 1 1 -74 0`;
+  const label = gold ? '★ CERTIFIED BANGER ★ CERTIFIED BANGER' : '• SELL THIS RECORD • SELL THIS RECORD';
+  const thumbT = gold ? `translate(${C} ${C - 1}) scale(-1.25 1.25) translate(-12 -12)` : `translate(${C} ${C + 1}) rotate(180) scale(1.25) translate(-12 -12)`;
+  // folded top-right corner for the tarnished seal
+  const A = pt(-74, R + 1.5), B = pt(-16, R + 1.5);
+  const clip = `${A[0]},${A[1]} ${B[0]},${B[1]} 130,${B[1]} 130,130 -10,130 -10,-10 ${A[0]},-10`;
+  const flap = `M ${A[0].toFixed(2)} ${A[1].toFixed(2)} A ${R + 1.5} ${R + 1.5} 0 0 0 ${B[0].toFixed(2)} ${B[1].toFixed(2)} Z`;
+  // small arc bulging inward = the cut-off corner folded down over the front of the seal
+  const ribbons = gold ? `<path d="M38 92 L28 128 L40 120 L48 130 L54 96 Z" fill="url(#${id}r)"/><path d="M82 92 L92 128 L80 120 L72 130 L66 96 Z" fill="url(#${id}r)"/>` : '';
+  return `<svg class="seal ${kind}" viewBox="0 ${gold ? -2 : 2} 120 ${gold ? 134 : 120}" width="${size}" height="${size * (gold ? 134 : 120) / 120}" style="width:${size}px;height:${(size * (gold ? 134 : 120) / 120).toFixed(1)}px;stroke:none;fill:none;overflow:visible" role="img" aria-label="${gold ? 'Certified Banger' : 'Sell this Record'}">
+  <defs>
+    <radialGradient id="${id}g" cx="38%" cy="32%" r="75%">${gold
+      ? '<stop offset="0" stop-color="#fff6c8"/><stop offset=".45" stop-color="#f6c945"/><stop offset=".8" stop-color="#c8901a"/><stop offset="1" stop-color="#8a5a06"/>'
+      : '<stop offset="0" stop-color="#b9a77a"/><stop offset=".5" stop-color="#8f7b4c"/><stop offset="1" stop-color="#5a4a28"/>'}</radialGradient>
+    <linearGradient id="${id}r" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d9a520"/><stop offset="1" stop-color="#9c6b0a"/></linearGradient>
+    <linearGradient id="${id}f" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d3c497"/><stop offset=".55" stop-color="#a8935f"/><stop offset="1" stop-color="#6e5b33"/></linearGradient>
+    <filter id="${id}s" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="-1.5" dy="2" stdDeviation="1.6" flood-color="#000" flood-opacity=".55"/></filter>
+    <clipPath id="${id}c"><polygon points="${clip}"/></clipPath>
+    <path id="${id}p" d="${ring}"/>
+  </defs>
+  ${ribbons}
+  <g ${gold ? '' : `clip-path="url(#${id}c)"`}>
+    <path d="${rim}" fill="url(#${id}g)" stroke="${gold ? '#8a5a06' : '#4a3c1f'}" stroke-width="1"/>
+    <circle cx="${C}" cy="${C}" r="44" fill="none" stroke="${gold ? '#fff1b0' : '#c9b98d'}" stroke-opacity="${gold ? .8 : .35}" stroke-width="1.2"/>
+    <circle cx="${C}" cy="${C}" r="29" fill="none" stroke="${gold ? '#8a5a06' : '#4a3c1f'}" stroke-opacity=".6" stroke-width="1.2"/>
+    ${gold ? '' : `<g fill="#5f7d62" opacity=".38"><ellipse cx="34" cy="78" rx="11" ry="7"/><ellipse cx="78" cy="88" rx="8" ry="5"/><ellipse cx="44" cy="40" rx="6" ry="4"/><ellipse cx="88" cy="66" rx="5" ry="7"/></g>
+      <g stroke="#3b301a" stroke-opacity=".45" stroke-width=".8"><path d="M26 64 L50 92"/><path d="M60 98 L90 80"/><path d="M30 46 L42 38"/></g>`}
+    <text font-family="Arial Black, Arial, sans-serif" font-weight="900" font-size="9.6" fill="${gold ? '#6b4204' : '#3b301a'}" ${gold ? '' : 'opacity=".8"'}>
+      <textPath href="#${id}p" textLength="226" lengthAdjust="spacing">${label}</textPath></text>
+    <g transform="${thumbT}"><path d="${THUMB_PATH}" fill="${gold ? '#6b4204' : '#3b301a'}" ${gold ? '' : 'opacity=".75"'}/></g>
+    ${gold ? `<path d="M30 30 Q60 6 92 34" fill="none" stroke="#fffbe6" stroke-opacity=".55" stroke-width="3" stroke-linecap="round"/>` : ''}
+  </g>
+  ${gold ? '' : `<g filter="url(#${id}s)"><path d="${flap}" fill="url(#${id}f)" stroke="#4a3c1f" stroke-width=".8"/>
+      <g fill="#5f7d62" opacity=".3"><ellipse cx="${(A[0] + B[0]) / 2 - 5}" cy="${(A[1] + B[1]) / 2 + 5}" rx="3.5" ry="2.2"/></g></g>
+    <path d="M ${A[0].toFixed(2)} ${A[1].toFixed(2)} L ${B[0].toFixed(2)} ${B[1].toFixed(2)}" stroke="#2a2214" stroke-width="1.1" stroke-opacity=".8"/>`}
+</svg>`;
+}
+const sealTitle = k => k === 'banger' ? 'Certified Banger' : 'Sell this Record';
+
 /* ================================================================ about this record (Discogs credits) */
 
 const PRODUCTION = /engineer|produc|mix|master|record|lacquer|cut by|remaster|programm|edit|a&r|executive|technician|tape op|assistant/i;
@@ -858,31 +1012,36 @@ function aboutHtml(c) {
   return out.join('');
 }
 
-/* ================================================================ lyrics (licensed, via Musixmatch) */
+/* ================================================================ lyrics (Genius's own embed) */
 
+function geniusFrame(r) {
+  // lyrics.html (on this site) loads Genius's official embed for the song
+  const src = 'lyrics.html?id=' + encodeURIComponent(Number(r.id)) + '&url=' + encodeURIComponent(r.url || '');
+  return `<iframe class="genius" title="Lyrics from Genius" src="${esc(src)}" loading="eager" referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
+}
+
+const splitArtists = s => String(s || '').split(/\s+\/\s+|,\s+|\s+&\s+|\s+(?:feat\.?|featuring|vs\.?|x)\s+/i).map(x => x.trim()).filter(Boolean);
 async function openLyrics(a, i) {
   const t = (S.tracks[a.id] || [])[i]; if (!t) return;
   const head = `<div class="lt" style="text-align:left;margin:0 0 2px">${esc(t.title)}</div>
-    <div class="muted small" style="text-align:left;margin-bottom:12px">${esc(a.bands.join(' / '))} \u00b7 ${esc(a.title)}</div>`;
-  const foot = `<div class="row" style="gap:8px;margin-top:16px"><button class="btn grow" data-l-close>Close</button></div>`;
-  const search = `https://www.musixmatch.com/search?query=${encodeURIComponent(a.bands[0] + ' ' + t.title)}`;
-  listenUI(head + '<div class="spinner" style="margin:24px auto"></div>' + foot);
+    <div class="muted small" style="text-align:left;margin-bottom:12px">${esc(t.artist || a.bands.join(' / '))} \u00b7 ${esc(a.title)}</div>`;
+  const foot = extra => `<div class="row" style="gap:8px;margin-top:14px">${extra || ''}<button class="btn grow" data-l-close>Close</button></div>`;
+  listenUI(head + '<div class="spinner" style="margin:24px auto"></div>' + foot());
   const key = a.id + ':' + t.title;
   try {
-    if (!navigator.onLine && !S.lyrics[key]) throw new Error('Lyrics need an internet connection.');
-    const r = S.lyrics[key] || await API.get('lyrics', { artists: a.bands.join('|'), title: t.title });
+    if (!navigator.onLine) throw new Error('Lyrics need an internet connection.');
+    const artists = t.artist ? splitArtists(t.artist) : (isComp(a) ? [] : a.bands);
+    const r = S.lyrics[key] || await API.get('lyrics', { artists: artists.join('|'), title: t.title });
     S.lyrics[key] = r;
-    let body;
-    if (!r.found) body = `<p class="muted">No lyrics found for this track.</p><a class="btn" href="${search}" target="_blank" rel="noopener">Search on Musixmatch</a>`;
-    else if (r.instrumental) body = '<p class="muted">This track is an instrumental.</p>';
-    else body = `<div class="lyrics">${esc(r.body)}</div>
-      ${r.copyright ? `<div class="muted small" style="margin-top:12px;white-space:pre-line">${esc(r.copyright)}</div>` : ''}
-      <div class="muted small" style="margin-top:8px">Lyrics licensed &amp; provided by Musixmatch.
-      <a href="${esc(r.backlink || search)}" target="_blank" rel="noopener">Full lyrics on Musixmatch</a></div>
-      ${r.pixel ? `<img src="${esc(r.pixel)}" alt="" width="1" height="1" style="position:absolute;opacity:0" referrerpolicy="no-referrer">` : ''}`;
-    if (!$('#listen').hidden) listenUI(head + body + foot);
+    if ($('#listen').hidden) return;
+    if (!r.found) {
+      listenUI(head + '<p class="muted">Genius doesn\u2019t seem to have this song.</p>' +
+        foot(`<a class="btn grow" href="${esc(r.search || 'https://genius.com/search?q=' + encodeURIComponent((t.artist || a.bands[0] || '') + ' ' + t.title))}" target="_blank" rel="noopener">Search Genius</a>`));
+    } else {
+      listenUI(head + geniusFrame(r) + foot(`<a class="btn grow" href="${esc(r.url)}" target="_blank" rel="noopener">Open on Genius</a>`));
+    }
   } catch (e) {
-    if (!$('#listen').hidden) listenUI(head + `<p class="muted">${esc(e.message)}</p>` + foot);
+    if (!$('#listen').hidden) listenUI(head + `<p class="muted">${esc(e.message)}</p>` + foot());
   }
 }
 
@@ -973,7 +1132,7 @@ function findInCollection(r) {
   const hits = [];
   pool.forEach(a => (S.tracks[a.id] || []).forEach((t, i) => {
     const tt = norm(t.title);
-    if (close(tt, nt)) hits.push({ a, i, t, exact: tt === nt, byArtist: a.bands.some(b => bands.includes(b)), sameAlbum: close(norm(a.title), nal) });
+    if (close(tt, nt)) hits.push({ a, i, t, exact: tt === nt, byArtist: a.bands.some(b => bands.includes(b)) || (!!t.artist && close(norm(t.artist), na)), sameAlbum: close(norm(a.title), nal) });
   }));
   hits.sort((x, y) => (y.byArtist - x.byArtist) || (y.sameAlbum - x.sameAlbum) || (y.exact - x.exact) || (x.a.rated - y.a.rated));
   return { bands, hits: hits.filter(h => h.byArtist || h.exact).slice(0, 6) };
@@ -1007,24 +1166,131 @@ function resultCard(kind, msg) {
     <div class="row" style="gap:8px;margin-top:10px"><button class="btn grow" data-l-close>Close</button><button class="btn primary grow" data-l-again>Try again</button></div>`;
 }
 
+/* ================================================================ now spinning: listen & rate, one track at a time */
+
+const SP = { a: null, i: 0, el: null, flip: null };
+const sideOf = pos => { const m = String(pos).match(/^([A-Z])\d*$/i) || String(pos).match(/^([A-Z])\d/i); return m ? m[1].toUpperCase() : ''; };
+
+function openSpin(a) {
+  const tracks = S.tracks[a.id];
+  if (!tracks || !tracks.length) { toast('Load the track list first.'); return; }
+  SP.a = a; SP.flip = null; SP.finished = false;
+  const first = tracks.findIndex(t => t.score === '');
+  SP.i = first < 0 ? 0 : first;
+  if (!SP.el) {
+    SP.el = document.createElement('div'); SP.el.className = 'spin'; document.body.appendChild(SP.el);
+    SP.el.addEventListener('click', spinClick);
+  }
+  SP.el.hidden = false; document.body.style.overflow = 'hidden';
+  history.pushState(Object.assign({}, route, { spin: 1 }), '');
+  renderSpin();
+}
+function closeSpin(fromBack) {
+  if (!SP.el || SP.el.hidden) return;
+  SP.el.hidden = true; document.body.style.overflow = '';
+  if (!fromBack) history.back(); else render(false);
+}
+function renderSpin() {
+  const a = SP.a, tracks = S.tracks[a.id], t = tracks[SP.i];
+  const done = a.n && a.rated === a.n;
+  const side = sideOf(t.pos);
+  let mid;
+  if (SP.flip) {
+    mid = `<div class="flip"><div class="flipdisc"></div><div class="fl1">Flip the record</div><div class="muted">Side ${esc(SP.flip)} is up next</div>
+      <button class="btn primary big" data-sp="continue">Side ${esc(SP.flip)} is playing</button></div>`;
+  } else if (SP.finished) {
+    const k = award(a), p = albumScore(a);
+    mid = `<div class="flip">${k ? `<div class="doneseal">${sealSvg(k, 170)}</div>` : ring(p, 'xl')}
+      <div class="fl1">${k === 'banger' ? 'Certified Banger!' : k === 'sell' ? 'Sell this record' : 'Album finished'}</div>
+      <div class="muted">${pct(p)} \u00b7 ${countsHtml(a)}</div>
+      <div class="row" style="gap:8px;margin-top:18px;justify-content:center"><button class="btn" data-sp="close">Back to album</button><button class="btn primary" data-sp="next-album">Next album</button></div></div>`;
+  } else {
+    mid = `<div class="spcover">${cover(a, true)}</div>
+      <div class="spside">${side ? 'Side ' + esc(side) + ' \u00b7 ' : ''}Track ${SP.i + 1} of ${tracks.length}</div>
+      <div class="sptitle">${esc(t.title)}</div>
+      <div class="spthumbs">${[0, 0.5, 1].map(v => `<button class="spt${t.score === v ? ' on' : ''}" data-spv="${v}" aria-label="${thumbName(v)}">${thumb(v)}</button>`).join('')}</div>
+      <div class="row spnav"><button class="btn" data-sp="prev" ${SP.i === 0 ? 'disabled' : ''}>\u2039 Previous</button>
+        <button class="btn" data-sp="lyrics">Lyrics</button>
+        <button class="btn" data-sp="next" ${SP.i === tracks.length - 1 ? 'disabled' : ''}>Next \u203a</button></div>`;
+  }
+  SP.el.innerHTML = `<div class="sptop"><button class="iconbtn" data-sp="close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <div class="grow"><div class="small muted">Now spinning</div><div class="ellip" style="font-weight:700">${esc(a.title)}</div></div>
+      <div id="spring">${ring(albumScore(a), '')}</div></div>
+    <div class="dots">${tracks.map((x, k) => `<i class="${x.score === '' ? '' : x.score === 0 ? 'd0' : x.score === 0.5 ? 'd5' : 'd1'}${k === SP.i ? ' cur' : ''}"></i>`).join('')}</div>
+    <div class="spbody">${mid}</div>`;
+}
+function spinGo(j) {
+  const tracks = S.tracks[SP.a.id];
+  if (j >= tracks.length) { SP.finished = true; renderSpin(); return; }
+  const from = sideOf(tracks[SP.i].pos), to = sideOf(tracks[j].pos);
+  SP.i = Math.max(0, j);
+  SP.flip = from && to && from !== to && j > 0 ? to : null;
+  renderSpin();
+}
+function spinClick(e) {
+  const v = e.target.closest('[data-spv]');
+  if (v) {
+    const a = SP.a, t = S.tracks[a.id][SP.i], val = Number(v.dataset.spv);
+    const wasDone = a.n && a.rated === a.n;
+    applyTap(a, SP.i, t.score === val ? '' : val);
+    buzz(); renderSpin();
+    if (t.score !== '') {
+      clearTimeout(SP.timer);
+      SP.timer = setTimeout(() => {
+        if (SP.el.hidden) return;
+        if (a.n && a.rated === a.n && !wasDone) { SP.finished = true; renderSpin(); return; }
+        const tr = S.tracks[a.id];
+        let j = tr.findIndex((x, k) => k > SP.i && x.score === '');
+        if (j < 0) j = SP.i + 1;
+        spinGo(j);
+      }, 450);
+    }
+    return;
+  }
+  const b = e.target.closest('[data-sp]'); if (!b) return;
+  const act = b.dataset.sp;
+  if (act === 'close') closeSpin(false);
+  else if (act === 'prev') { SP.finished = false; SP.flip = null; SP.i = Math.max(0, SP.i - 1); renderSpin(); }
+  else if (act === 'next') spinGo(SP.i + 1);
+  else if (act === 'continue') { SP.flip = null; renderSpin(); }
+  else if (act === 'lyrics') openLyrics(SP.a, SP.i);
+  else if (act === 'next-album') {
+    const n = nextAlbumAfter(SP.a);
+    SP.el.hidden = true; document.body.style.overflow = '';
+    if (n) { history.replaceState(route, ''); go({ tab: route.tab, band: route.band, album: n.row }, true); } else history.back();
+  }
+}
+
 /* ================================================================ clicks shared across screens */
 
 $('#view').addEventListener('click', e => {
+  const sb = e.target.closest('[data-seal]');
+  if (sb) { toast(sb.dataset.seal === 'banger' ? 'Certified Banger: 98% or more with every track scored' : 'Sell this Record: under 50% with every track scored'); return; }
+  const sp = e.target.closest('[data-spin]');
+  if (sp) { openSpin(S.byRow.get(Number(sp.dataset.spin))); return; }
+  const sg = e.target.closest('[data-song]');
+  if (sg) { const [row, i] = sg.dataset.song.split(':').map(Number); go({ tab: 'library', album: row, hl: i }); return; }
+  if (e.target.closest('[data-allsides]')) { route = Object.assign({}, route, { all: 1 }); history.replaceState(route, ''); render(false); return; }
+  if (e.target.closest('[data-oneside]')) { route = Object.assign({}, route); delete route.all; history.replaceState(route, ''); render(false); return; }
   const ly = e.target.closest('[data-lyr]');
   if (ly) { openLyrics(S.byRow.get(route.album), Number(ly.dataset.lyr)); return; }
   const seg = e.target.closest('.seg button');
   if (seg) {
     const a = S.byRow.get(route.album), row = seg.closest('.track'), i = Number(row.dataset.i);
     const t = S.tracks[a.id][i], v = Number(seg.dataset.v);
-    const prev = t.score, wasDone = a.n && a.rated === a.n;
+    const vb = viewBand(a), before = statsFor(a, vb);
+    const prev = t.score, wasDone = before.n && before.rated === before.n;
     const next = prev === v ? '' : v;                   // tap a lit thumb again to clear it
     applyTap(a, i, next);
     buzz();
     const undo = () => { applyTap(a, i, prev); toast('Undone'); };
-    if (a.n && a.rated === a.n && !wasDone) {
+    const after = statsFor(a, vb);
+    if (after.n && after.rated === after.n && !wasDone) {
       $('#done').innerHTML = doneCard(a);
       setTimeout(() => $('#done').scrollIntoView({ behavior: 'smooth', block: 'center' }), 150);
-      toast('Album finished: ' + pct(albumScore(a)), { label: 'Undo', run: undo }, 5000);
+      const k = award(a);
+      toast((k ? sealTitle(k) + '! ' : 'Album finished: ') + pct(albumScore(a)), { label: 'Undo', run: undo }, 5000);
+      if (k === 'banger') { try { navigator.vibrate && navigator.vibrate([30, 60, 30, 60, 80]); } catch (e) {} }
     } else {
       toast(next === '' ? 'Cleared \u00b7 ' + t.title : thumbName(next) + ' \u00b7 ' + t.title, { label: 'Undo', run: undo }, 3500);
       if (prev === '' && next !== '') scrollToNext(a, i);
