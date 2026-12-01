@@ -1,7 +1,7 @@
 /* Album Reviews - phone app. Talks to the Google Sheet through its Apps Script web app. */
 'use strict';
 
-const APP_VERSION = '5.0.0';
+const APP_VERSION = '5.1.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sortKey = s => s.toLowerCase().replace(/^the\s+/, '');
@@ -58,12 +58,22 @@ const API = {
   async get(action, params = {}) {
     const c = this.conn(); if (!c) throw new Error('Not connected');
     const q = new URLSearchParams(Object.assign({ action, key: c.key }, params));
-    return this.handle(await fetch(c.url + '?' + q.toString(), { redirect: 'follow' }));
+    return this.handle(await this.send(c.url + '?' + q.toString(), { redirect: 'follow' }));
   },
   async post(action, body) {
     const c = this.conn(); if (!c) throw new Error('Not connected');
     // text/plain keeps this a "simple" request, which Apps Script accepts cross-origin
-    return this.handle(await fetch(c.url, { method: 'POST', redirect: 'follow', body: JSON.stringify(Object.assign({ action, key: c.key }, body)) }));
+    return this.handle(await this.send(c.url, { method: 'POST', redirect: 'follow', body: JSON.stringify(Object.assign({ action, key: c.key }, body)) }));
+  },
+  async send(url, opts) {
+    try { return await fetch(url, opts); }
+    catch (e) {
+      if (!navigator.onLine) throw new Error('You\u2019re offline.');
+      const dev = /\/dev(\?|$)/.test(url);
+      throw new Error(dev
+        ? 'This code points to the test (/dev) address. In the sheet, run Album Reviews > Connect phone app, paste the Web app URL ending in /exec, and use the new code.'
+        : 'Couldn\u2019t reach your sheet. Check the web app\u2019s access is set to \u201cAnyone\u201d (Deploy > Manage deployments), then run Album Reviews > Connect phone app again and use the new code.');
+    }
   },
   async handle(res) {
     if (!res.ok) throw new Error('Sheet replied ' + res.status);
