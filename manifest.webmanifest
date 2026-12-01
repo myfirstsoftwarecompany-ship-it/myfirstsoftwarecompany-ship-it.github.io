@@ -1,0 +1,23 @@
+{
+  "id": "./",
+  "name": "Album Reviews",
+  "short_name": "Album Reviews",
+  "description": "Score your record collection track by track, synced with your Google Sheet and Discogs.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#121417",
+  "theme_color": "#121417",
+  "categories": ["music", "entertainment", "lifestyle"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "screenshots": [
+    { "src": "screenshots/home.png", "sizes": "1080x2340", "type": "image/png", "form_factor": "narrow", "label": "Your progress and what to review next" },
+    { "src": "screenshots/album.png", "sizes": "1080x2340", "type": "image/png", "form_factor": "narrow", "label": "Thumbs up, sideways or down on every track" },
+    { "src": "screenshots/library.png", "sizes": "1080x2340", "type": "image/png", "form_factor": "narrow", "label": "Browse by band and folder" }
+  ]
+}
