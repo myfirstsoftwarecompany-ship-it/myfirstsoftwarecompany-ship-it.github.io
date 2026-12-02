@@ -1,7 +1,7 @@
 /* Album Reviews - phone app. Talks to the Google Sheet through its Apps Script web app. */
 'use strict';
 
-const APP_VERSION = '8.0.0';
+const APP_VERSION = '8.2.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sortKey = s => s.toLowerCase().replace(/^the\s+/, '');
@@ -177,28 +177,30 @@ function uniqueTitle(labels, artist, title, folder) {
 /* ---------- track lists: drop the CD / download copy of the same songs */
 
 const GENERIC_TITLES = /^(untitled|intro|outro|interlude|hidden track|silence|bonus track|\?+|-+)$/;
+/** Compare titles loosely, keeping letters in every language: "Monarch" and "Monarch (한국어 버전)" are different songs. */
 function normTitle(t) {
-  return String(t).toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
+  return String(t).toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/&/g, 'and').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 function medium(pos) {
   if (/^[A-Z]{1,2}\d*[A-Z]?$/.test(pos)) return 'vinyl';
   return pos.replace(/\d+[A-Z]?$/, '').replace(/[-.\s]+$/, '').replace(/\d+$/, '');
 }
+/** Drop a song only when it's listed again for another format (the CD or download copy).
+    Same-title songs on the same record (one per side, or a version in another language) are kept. */
 function dedupeTracks(list) {
   const seen = new Set(), firstMedium = {};
   return list.filter(t => {
     const k = normTitle(t.title), pos = String(t.pos).trim().toUpperCase(), med = medium(pos);
-    if (GENERIC_TITLES.test(k) || !k) {
-      const g = k + '#' + pos;
-      if (seen.has(g)) return false;
-      if (firstMedium[k] !== undefined && firstMedium[k] !== med) return false;
-      if (firstMedium[k] === undefined) firstMedium[k] = med;
-      seen.add(g); return true;
-    }
-    if (seen.has(k)) return false;
-    seen.add(k); return true;
+    const exact = k + '#' + pos;
+    if (seen.has(exact)) return false;                                        // the very same line twice
+    if (firstMedium[k] !== undefined && firstMedium[k] !== med) return false;  // the CD / download copy
+    if (firstMedium[k] === undefined) firstMedium[k] = med;
+    seen.add(exact); return true;
   });
 }
+
+const PARSE_V = 2;       // v2: alternate-language versions and same-title songs on one record are kept (v1 dropped them)
+const relFresh = r => r && (r.v || 1) >= PARSE_V;
 
 /** Everything the app keeps from one Discogs release: tracks (with their own artists), credits, cover. */
 function parseRelease(d) {
@@ -214,7 +216,7 @@ function parseRelease(d) {
   });
   const img = (d.images || [])[0];
   return { tracks: dedupeTracks(raw), credits: buildCredits(d), cover: img ? (img.uri || img.uri150 || '') : '',
-    genres: d.genres || [], styles: d.styles || [], at: Date.now() };
+    genres: d.genres || [], styles: d.styles || [], at: Date.now(), v: PARSE_V };
 }
 
 function buildCredits(d) {
@@ -288,7 +290,7 @@ async function importFromSheet(code) {
 /* ---------- backups */
 
 function exportBackup() {
-  const data = { app: 'album-reviews', version: 1, username: (account() || {}).username || '', at: new Date().toISOString(), scores: S.scores, notes: S.notes };
+  const data = { app: 'album-reviews', version: 1, username: (account() || {}).username || '', at: new Date().toISOString(), scores: S.scores, notes: S.notes, hidden: S.hidden };
   const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
   const url = URL.createObjectURL(blob), link = document.createElement('a');
   link.href = url; link.download = 'album-reviews-backup-' + new Date().toISOString().slice(0, 10) + '.json';
@@ -299,8 +301,8 @@ function exportBackup() {
 async function importBackup(file) {
   const d = JSON.parse(await file.text());
   if (d.app !== 'album-reviews' || !d.scores) throw new Error('That isn’t an Album Reviews backup file.');
-  Object.assign(S.scores, d.scores); Object.assign(S.notes, d.notes || {});
-  await IDB.set('scores', S.scores); await IDB.set('notes', S.notes);
+  Object.assign(S.scores, d.scores); Object.assign(S.notes, d.notes || {}); Object.assign(S.hidden, d.hidden || {});
+  await IDB.set('scores', S.scores); await IDB.set('notes', S.notes); await IDB.set('hidden', S.hidden);
   rebuild();
   return Object.keys(d.scores).length;
 }
@@ -309,7 +311,7 @@ async function importBackup(file) {
 
 const S = {
   albums: [], byRow: new Map(), tracks: {}, byBand: {}, at: 0,
-  rel: {}, scores: {}, notes: {}, history: LS.get('history', []),
+  all: [], hidden: {}, rel: {}, scores: {}, notes: {}, history: LS.get('history', []),
   folder: LS.get('folder', 'All'), sort: LS.get('sort', 'az'), q: '',
   loading: false, prefetching: false, loadMsg: '', lastError: '',
   nextPick: null, bandLimit: 120, status: LS.get('status', 'all'), lyrics: {}, taste: LS.get('taste', 'decade'), tasteAll: false
@@ -349,7 +351,8 @@ function applyRelease(id) {
 function rebuild() {
   S.tracks = {};
   Object.keys(S.rel).forEach(applyRelease);
-  S.albums.forEach(a => {
+  S.albums = S.all.filter(a => !S.hidden[a.row]);          // hidden records stay out of every screen
+  S.all.forEach(a => {
     a.note = S.notes[a.row] || '';
     const r = S.rel[a.id];
     if (r) { if (r.cover && !a.cover) a.cover = r.cover; if (r.styles && r.styles.length && !(a.styles || []).length) a.styles = r.styles; }
@@ -378,7 +381,7 @@ async function loadCollection(silent) {
       page++;
     } while (page <= pages);
     const labels = new Set();
-    S.albums = items.map(it => {
+    S.all = items.map(it => {
       const b = it.basic_information || {}, artist = artistString(b.artists);
       const folder = folders[it.folder_id] || 'Uncategorized';
       const title = uniqueTitle(labels, artist, String(b.title || '').trim(), folder);
@@ -387,7 +390,7 @@ async function loadCollection(silent) {
         genres: b.genres || [], styles: b.styles || [], cover: b.cover_image || '', added: it.date_added || '' };
     });
     S.at = Date.now();
-    await IDB.set('collection', { albums: S.albums, at: S.at, username: acct.username });
+    await IDB.set('collection', { albums: S.all, at: S.at, username: acct.username });
     rebuild();
     S.lastError = '';
     render();
@@ -404,13 +407,15 @@ async function loadCollection(silent) {
 
 /** One release's track list and credits (cached on the phone after the first time). */
 async function getRelease(id, urgent) {
-  if (S.rel[id]) return S.rel[id];
-  const d = await DG.get('/releases/' + encodeURIComponent(id), urgent);
+  if (relFresh(S.rel[id]) || (S.rel[id] && !navigator.onLine)) return S.rel[id];
+  let d;
+  try { d = await DG.get('/releases/' + encodeURIComponent(id), urgent); }
+  catch (e) { if (S.rel[id]) return S.rel[id]; throw e; }        // keep the older copy if the refresh fails
   const r = d ? parseRelease(d) : { tracks: [], credits: null, cover: '', genres: [], styles: [], at: Date.now(), missing: true };
   S.rel[id] = r;
   IDB.put('rel', id, r).catch(() => {});
   applyRelease(id);
-  S.albums.filter(a => a.id === id).forEach(a => { if (r.cover && !a.cover) a.cover = r.cover; recount(a); });
+  S.all.filter(a => a.id === id).forEach(a => { if (r.cover && !a.cover) a.cover = r.cover; recount(a); });
   return r;
 }
 
@@ -419,12 +424,17 @@ async function prefetch() {
   if (S.prefetching || !account()) return;
   S.prefetching = true; status();
   try {
-    const ids = [...new Set(S.albums.map(a => a.id))].filter(id => !S.rel[id]);
+    const all = [...new Set(S.albums.map(a => a.id))];
+    const ids = all.filter(id => !S.rel[id]).concat(all.filter(id => S.rel[id] && !relFresh(S.rel[id])));   // new first, then refresh old copies
     for (const id of ids) {
       if (!navigator.onLine || !account()) break;
       while (document.visibilityState !== 'visible') await sleep(3000);
-      if (S.rel[id]) continue;
-      try { await getRelease(id, false); } catch (e) { if (/token/.test(e.message)) break; await sleep(5000); }
+      if (relFresh(S.rel[id])) continue;
+      try {
+        await getRelease(id, false);
+        const open = route.album && S.byRow.get(route.album);
+        if (open && open.id === id) render(false);
+      } catch (e) { if (/token/.test(e.message)) break; await sleep(5000); }
       status();
     }
   } finally {
@@ -454,7 +464,7 @@ function statsFor(a, band) {
 }
 const scoreOf = st => st.rated > 0 && st.n > 0 ? st.sum / st.n : null;
 const albumScoreFor = (a, band) => scoreOf(statsFor(a, band));
-const normName = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').replace(/^the\s+/, '').trim();
+const normName = s => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/&/g, 'and').replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/^the\s+/, '').trim();
 
 function bandScore(b) {
   const xs = (S.byBand[b] || []).map(a => albumScoreFor(a, b)).filter(x => x !== null);
@@ -473,6 +483,29 @@ function setScore(a, t, value) {
 }
 let scoreTimer;
 
+/* ---------- hiding records (the app only; Discogs is never changed) */
+
+function setHidden(rows, hide) {
+  rows.forEach(r => { if (hide) S.hidden[r] = Date.now(); else delete S.hidden[r]; });
+  IDB.set('hidden', S.hidden).catch(() => {});
+  rebuild();
+}
+function hideAlbum(a) {
+  const back = route.album === a.row;
+  setHidden([a.row], true);
+  if (back) history.back(); else render(false);
+  setTimeout(() => toast(`Hidden: ${a.title}`, { label: 'Undo', run: () => { setHidden([a.row], false); render(false); toast('Back in your list'); } }, 6000), 50);
+}
+/** Extra copies of the exact same Discogs release (e.g. one in "7\"" and one in "Wall Mount"): keep the first. */
+function duplicateCopies() {
+  const seen = new Set(), extra = [];
+  S.all.forEach(a => {
+    if (S.hidden[a.row]) return;
+    if (seen.has(a.id)) extra.push(a); else seen.add(a.id);
+  });
+  return extra;
+}
+
 function saveNote(a, note) {
   if ((a.note || '') === note) return;
   a.note = note;
@@ -486,7 +519,7 @@ function status() {
   if (S.loading) { c.className = 'sync wait'; c.textContent = S.loadMsg || 'Loading…'; return; }
   if (!navigator.onLine) { c.className = 'sync off'; c.textContent = 'Offline'; return; }
   if (S.prefetching) {
-    const total = new Set(S.albums.map(a => a.id)).size, have = Object.keys(S.rel).length;
+    const total = new Set(S.albums.map(a => a.id)).size, have = Object.keys(S.rel).filter(id => relFresh(S.rel[id])).length;
     c.className = 'sync wait'; c.textContent = `Tracks ${fmtN(have)}/${fmtN(total)}`; return;
   }
   if (S.lastError) { c.className = 'sync off'; c.textContent = 'Discogs problem'; return; }
@@ -615,8 +648,8 @@ function bindWelcome() {
       if (!me || !me.username) throw new Error('Discogs didn\u2019t accept the token.');
       const prev = account();
       if (prev && prev.username !== me.username) {            // a different person: start them fresh
-        S.albums = []; S.scores = {}; S.notes = {}; S.rel = {}; S.tracks = {};
-        await IDB.set('scores', {}); await IDB.set('notes', {}); await IDB.set('collection', null); await IDB.clear('rel');
+        S.albums = []; S.all = []; S.hidden = {}; S.scores = {}; S.notes = {}; S.rel = {}; S.tracks = {};
+        await IDB.set('scores', {}); await IDB.set('notes', {}); await IDB.set('hidden', {}); await IDB.set('collection', null); await IDB.clear('rel');
       }
       LS.set('account', { token, username: me.username });
       toast('Connected as ' + me.username + '. Loading your collection\u2026');
@@ -865,7 +898,7 @@ function renderAlbum(v) {
         <div class="meta">${esc([a.year, a.folder, a.format].filter(Boolean).join(' · '))}</div>
         ${(a.styles && a.styles.length) || (a.genres && a.genres.length) ? `<div class="meta">${esc((a.styles && a.styles.length ? a.styles : a.genres).join(', '))}</div>` : ''}
         <button class="btn sharebtn primary" data-spin="${a.row}"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 3a9 9 0 019 9"/></svg>Listen &amp; rate</button>
-        <button class="btn sharebtn" data-share="${a.row}"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.2 10.8l7.6-4.4M8.2 13.2l7.6 4.4"/></svg>Share</button></div>
+        <span class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sharebtn" data-share="${a.row}"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.2 10.8l7.6-4.4M8.2 13.2l7.6 4.4"/></svg>Share</button><button class="btn sharebtn" data-hide="${a.row}" title="Hide this record in the app (Discogs isn\u2019t changed)"><svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8M9.9 5.1A9.8 9.8 0 0112 5c5 0 9 5 10 7a17 17 0 01-3.2 4.2M6.6 6.6C4.4 8 2.8 10.2 2 12c1 2 5 7 10 7a9.6 9.6 0 004.4-1"/></svg>Hide</button></span></div>
         <div id="aring">${ring(scoreOf(st), 'l')}</div></div>
       ${st.idx ? `<div class="sidebar small"><span>${esc(vb)}\u2019s side \u00b7 ${st.n} of ${a.n} songs</span><button class="linkbtn" data-allsides>Show the whole split</button></div>`
         : route.band && route.all && sideIdx(a, route.band) ? `<div class="sidebar small"><span>Whole split \u00b7 ${a.n} songs</span><button class="linkbtn" data-oneside>Only ${esc(route.band)}</button></div>` : ''}
@@ -927,16 +960,30 @@ function progress(a) {
 
 /* ================================================================ settings */
 
+function hiddenCard() {
+  const hid = S.all.filter(a => S.hidden[a.row]).sort((x, y) => S.hidden[y.row] - S.hidden[x.row]);
+  const dups = duplicateCopies();
+  return `<div class="card"><h2>Hidden records</h2>
+    <p class="muted small" style="margin-top:0">Hide a record from its album page (the eye button). Hidden records leave every list and total
+      on this phone only; your Discogs collection isn\u2019t changed.</p>
+    ${dups.length ? `<p class="small" style="margin:0 0 8px">${dups.length} extra cop${dups.length === 1 ? 'y' : 'ies'} of the same Discogs release (same pressing in two folders, for example).</p>
+      <button class="btn" id="hidedups">Hide ${dups.length} extra cop${dups.length === 1 ? 'y' : 'ies'}</button>` : ''}
+    ${hid.length ? `<div class="list" style="margin-top:10px">${hid.map(a => `<div class="item">${cover(a)}
+      <span class="grow"><span class="ellip" style="display:block;font-weight:600">${esc(a.title)}</span><span class="muted small ellip" style="display:block">${esc(a.bands.join(' / '))} \u00b7 ${esc(a.folder)}</span></span>
+      <button class="btn" style="padding:7px 12px" data-unhide="${a.row}">Unhide</button></div>`).join('')}</div>`
+      : '<p class="muted small" style="margin-bottom:0">Nothing hidden.</p>'}</div>`;
+}
+
 function renderSettings(v) {
   $('#title').textContent = 'Settings';
   const acct = account(), k = keys();
   const installed = window.matchMedia('(display-mode: standalone)').matches;
-  const total = new Set(S.albums.map(a => a.id)).size, have = Object.keys(S.rel).filter(id => S.albums.some(a => a.id === id)).length;
+  const total = new Set(S.albums.map(a => a.id)).size, have = Object.keys(S.rel).filter(id => relFresh(S.rel[id]) && S.albums.some(a => a.id === id)).length;
   const lb = LS.get('lastBackup', 0), scored = Object.keys(S.scores).length;
   v.innerHTML = `
     <div class="card"><h2>Discogs</h2>
       ${acct ? `<div class="kv"><span>Signed in as</span><span>${esc(acct.username)}</span></div>
-        <div class="kv"><span>Records</span><span>${fmtN(S.albums.length)}</span></div>
+        <div class="kv"><span>Records</span><span>${fmtN(S.albums.length)}${S.all.length > S.albums.length ? ` <span class="muted">(${fmtN(S.all.length - S.albums.length)} hidden)</span>` : ''}</span></div>
         <div class="kv"><span>Track lists downloaded</span><span>${fmtN(have)} of ${fmtN(total)}</span></div>
         <div class="kv"><span>Collection loaded</span><span>${S.at ? timeAgo(S.at) : '\u2014'}</span></div>
         ${S.lastError ? `<p class="small" style="color:#ef9a9a">${esc(S.lastError)}</p>` : ''}
@@ -947,6 +994,8 @@ function renderSettings(v) {
         <input id="dtoken" type="password" autocomplete="off" placeholder="Token from discogs.com/settings/developers"></div>
       <button class="btn" id="connect">${acct ? 'Use this token' : 'Connect Discogs'}</button>
       ${acct ? '<p class="muted small" style="margin-bottom:0">Signing in with a different Discogs account starts that person fresh on this phone, so back up first.</p>' : ''}</div>
+
+    ${acct ? hiddenCard() : ''}
 
     <div class="card"><h2>Lyrics (Genius)</h2>
       <p class="muted small" style="margin-top:0">At genius.com/api-clients: <b>New API Client</b> (website and redirect URI can both be
@@ -978,6 +1027,13 @@ function renderSettings(v) {
     <p class="muted small" style="text-align:center">Album Reviews ${APP_VERSION} \u00b7 <a href="privacy.html" style="color:inherit">Privacy</a></p>`;
 
   bindWelcome();
+  const dupBtn = $('#hidedups');
+  if (dupBtn) dupBtn.onclick = () => {
+    const extra = duplicateCopies();
+    setHidden(extra.map(a => a.row), true); render(false);
+    toast(`Hid ${extra.length} extra cop${extra.length === 1 ? 'y' : 'ies'}`, { label: 'Undo', run: () => { setHidden(extra.map(a => a.row), false); render(false); } }, 8000);
+  };
+  document.querySelectorAll('[data-unhide]').forEach(b => b.onclick = () => { setHidden([Number(b.dataset.unhide)], false); render(false); toast('Back in your list'); });
   const rl = $('#reload'); if (rl) rl.onclick = () => loadCollection(false);
   const saveKey = (name, input, label) => {
     const val = ($(input).value || '').trim();
@@ -1617,6 +1673,8 @@ $('#view').addEventListener('click', e => {
   if (e.target.closest('[data-taste-all]')) { S.tasteAll = true; $('#taste').innerHTML = tasteCard(); return; }
   const nx = e.target.closest('[data-next]');
   if (nx) { const n = nextAlbumAfter(S.byRow.get(Number(nx.dataset.next))); if (n) go({ tab: route.tab, band: route.band, album: n.row }); else toast('Nothing left to review here. Nice.'); return; }
+  const hb = e.target.closest('[data-hide]');
+  if (hb) { const a = S.byRow.get(Number(hb.dataset.hide)); if (a) hideAlbum(a); return; }
   const sh = e.target.closest('[data-share]');
   if (sh) { shareAlbum(S.byRow.get(Number(sh.dataset.share)), sh); return; }
   const open = e.target.closest('[data-open]');
@@ -1650,9 +1708,9 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
   render();
   if (!account()) return;
   try {
-    const [col, scores, notes, rel] = await Promise.all([IDB.get('collection'), IDB.get('scores'), IDB.get('notes'), IDB.all('rel')]);
-    S.scores = scores || {}; S.notes = notes || {}; S.rel = rel || {};
-    if (col && col.albums && col.username === account().username) { S.albums = col.albums; S.at = col.at || 0; }
+    const [col, scores, notes, rel, hidden] = await Promise.all([IDB.get('collection'), IDB.get('scores'), IDB.get('notes'), IDB.all('rel'), IDB.get('hidden')]);
+    S.scores = scores || {}; S.notes = notes || {}; S.rel = rel || {}; S.hidden = hidden || {};
+    if (col && col.albums && col.username === account().username) { S.all = col.albums; S.at = col.at || 0; }
     rebuild(); render();
   } catch (e) {}
   if (!S.albums.length || Date.now() - S.at > 6 * 3600 * 1000) loadCollection(true);
