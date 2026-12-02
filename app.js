@@ -1,7 +1,7 @@
 /* Album Reviews - phone app. Talks to the Google Sheet through its Apps Script web app. */
 'use strict';
 
-const APP_VERSION = '8.2.0';
+const APP_VERSION = '8.3.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sortKey = s => s.toLowerCase().replace(/^the\s+/, '');
@@ -708,6 +708,7 @@ function renderHome(v) {
       : '<div class="muted">Everything in this folder has been reviewed. Nice.</div>'}
     </div>
 
+    ${newCard()}
     <div id="taste">${tasteCard()}</div>
     ${awardsCard()}
     ${cont.length ? `<div class="card list"><h2>Pick up where you left off</h2>${cont.map(a => item(a, `${a.rated} of ${a.n} scored`)).join('')}</div>` : ''}
@@ -756,6 +757,13 @@ function awardsCard() {
     <div class="list">${list.slice(0, 5).map(a => item(a, a.bands.join(' / '))).join('')}</div>${list.length > 5 ? `<div class="muted small" style="margin-top:6px">+ ${list.length - 5} more</div>` : ''}</div>` : '';
   return `<div class="card"><h2>Awards</h2>${row('banger', bangers)}${row('sell', sells)}</div>`;
 }
+/** The latest records added to your Discogs collection. */
+function newCard() {
+  const recent = S.albums.filter(a => a.added).sort((x, y) => String(y.added).localeCompare(String(x.added))).slice(0, 5);
+  if (!recent.length) return '';
+  const when = d => { const t = Date.parse(d); return isNaN(t) ? '' : 'added ' + timeAgo(t); };
+  return `<div class="card list"><h2>New in your collection</h2>${recent.map(a => item(a, [a.bands.join(' / '), when(a.added)].filter(Boolean).join(' \u00b7 '))).join('')}</div>`;
+}
 function item(a, sub, rank) {
   return `<button class="item" style="width:100%;text-align:left" data-open="${a.row}">${rank ? `<span class="rank">${rank}</span>` : ''}${cover(a)}
     <span class="grow"><span class="ellip" style="display:block;font-weight:600">${esc(a.title)}</span><span class="muted small ellip" style="display:block">${esc(sub)}</span></span>${pill(albumScore(a))}</button>`;
@@ -770,7 +778,9 @@ function timeAgo(t) {
   const m = Math.round((Date.now() - t) / 60000);
   if (m < 1) return 'just now'; if (m < 60) return m + ' min ago';
   const h = Math.round(m / 60); if (h < 24) return h + ' h ago';
-  return Math.round(h / 24) + ' days ago';
+  const d = Math.round(h / 24); if (d < 45) return d === 1 ? 'yesterday' : d + ' days ago';
+  const mo = Math.round(d / 30.4); if (mo < 12) return mo + ' months ago';
+  const y = Math.round(d / 365); return y === 1 ? 'a year ago' : y + ' years ago';
 }
 const folderLabel = f => f === 'Splits' ? 'All splits' : f;
 
@@ -898,7 +908,7 @@ function renderAlbum(v) {
         <div class="meta">${esc([a.year, a.folder, a.format].filter(Boolean).join(' · '))}</div>
         ${(a.styles && a.styles.length) || (a.genres && a.genres.length) ? `<div class="meta">${esc((a.styles && a.styles.length ? a.styles : a.genres).join(', '))}</div>` : ''}
         <button class="btn sharebtn primary" data-spin="${a.row}"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 3a9 9 0 019 9"/></svg>Listen &amp; rate</button>
-        <span class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sharebtn" data-share="${a.row}"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.2 10.8l7.6-4.4M8.2 13.2l7.6 4.4"/></svg>Share</button><button class="btn sharebtn" data-hide="${a.row}" title="Hide this record in the app (Discogs isn\u2019t changed)"><svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8M9.9 5.1A9.8 9.8 0 0112 5c5 0 9 5 10 7a17 17 0 01-3.2 4.2M6.6 6.6C4.4 8 2.8 10.2 2 12c1 2 5 7 10 7a9.6 9.6 0 004.4-1"/></svg>Hide</button></span></div>
+        <span class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sharebtn" data-spalbum="${a.row}" title="Play the album on Spotify"><svg viewBox="0 0 24 24" class="spl"><circle cx="12" cy="12" r="10"/><path d="M7 9.5c3.4-1 7.2-.6 10 1M7.6 12.6c2.8-.8 5.8-.4 8.2.9M8.3 15.5c2.2-.6 4.3-.3 6.2.7"/></svg>Spotify</button><button class="btn sharebtn" data-share="${a.row}"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.2 10.8l7.6-4.4M8.2 13.2l7.6 4.4"/></svg>Share</button><button class="btn sharebtn" data-hide="${a.row}" title="Hide this record in the app (Discogs isn\u2019t changed)"><svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8M9.9 5.1A9.8 9.8 0 0112 5c5 0 9 5 10 7a17 17 0 01-3.2 4.2M6.6 6.6C4.4 8 2.8 10.2 2 12c1 2 5 7 10 7a9.6 9.6 0 004.4-1"/></svg>Hide</button></span></div>
         <div id="aring">${ring(scoreOf(st), 'l')}</div></div>
       ${st.idx ? `<div class="sidebar small"><span>${esc(vb)}\u2019s side \u00b7 ${st.n} of ${a.n} songs</span><button class="linkbtn" data-allsides>Show the whole split</button></div>`
         : route.band && route.all && sideIdx(a, route.band) ? `<div class="sidebar small"><span>Whole split \u00b7 ${a.n} songs</span><button class="linkbtn" data-oneside>Only ${esc(route.band)}</button></div>` : ''}
@@ -934,7 +944,7 @@ function trackRow(t, i, showArtist) {
   if (showArtist === undefined) { const a = S.byRow.get(route.album); showArtist = !!a && (isComp(a) || isSplit(a)); }
   const cls = t.score === '' ? '' : (t.score === 0 ? 'r0' : t.score === 0.5 ? 'r5' : 'r1') + ' scored';
   const on = x => t.score !== '' && t.score === x ? ' on' : '';
-  return `<div class="track ${cls}" data-i="${i}"><span class="pos">${esc(t.pos)}</span><span class="tt">${esc(t.title)}${showArtist && t.artist ? `<span class="ta">${esc(t.artist)}</span>` : ''}</span>
+  return `<div class="track ${cls}" data-i="${i}"><button class="pl" data-play="${i}" aria-label="Play ${esc(t.title)} on Spotify" title="Play on Spotify"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z"/></svg><span>${esc(t.pos)}</span></button><span class="tt">${esc(t.title)}${showArtist && t.artist ? `<span class="ta">${esc(t.artist)}</span>` : ''}</span>
     <button class="lyr" data-lyr="${i}" aria-label="Lyrics for ${esc(t.title)}" title="Lyrics"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 10h16M4 14h10M4 18h7"/><path d="M18 13v6.2a1.8 1.8 0 11-1.6-1.8"/></svg></button>
     <span class="seg">${[0, 0.5, 1].map((v, k) => `<button class="s${['0', '5', '1'][k]}${on(v)}" data-v="${v}" aria-label="${thumbName(v)}" aria-pressed="${t.score === v}">${thumb(v)}</button>`).join('')}</span></div>`;
 }
@@ -997,6 +1007,8 @@ function renderSettings(v) {
 
     ${acct ? hiddenCard() : ''}
 
+    ${spotifyCard()}
+
     <div class="card"><h2>Lyrics (Genius)</h2>
       <p class="muted small" style="margin-top:0">At genius.com/api-clients: <b>New API Client</b> (website and redirect URI can both be
         <span style="user-select:all">${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}</span>), then <b>Generate Access Token</b>.</p>
@@ -1027,6 +1039,7 @@ function renderSettings(v) {
     <p class="muted small" style="text-align:center">Album Reviews ${APP_VERSION} \u00b7 <a href="privacy.html" style="color:inherit">Privacy</a></p>`;
 
   bindWelcome();
+  bindSpotifyCard();
   const dupBtn = $('#hidedups');
   if (dupBtn) dupBtn.onclick = () => {
     const extra = duplicateCopies();
@@ -1545,7 +1558,7 @@ const sideOf = pos => { const m = String(pos).match(/^([A-Z])\d*$/i) || String(p
 function openSpin(a) {
   const tracks = S.tracks[a.id];
   if (!tracks || !tracks.length) { toast('Load the track list first.'); return; }
-  SP.a = a; SP.flip = null; SP.finished = false;
+  SP.a = a; SP.flip = null; SP.finished = false; SP.played = null;
   const first = tracks.findIndex(t => t.score === '');
   SP.i = first < 0 ? 0 : first;
   if (!SP.el) {
@@ -1581,6 +1594,7 @@ function renderSpin() {
       <div class="sptitle">${esc(t.title)}</div>
       <div class="spthumbs">${[0, 0.5, 1].map(v => `<button class="spt${t.score === v ? ' on' : ''}" data-spv="${v}" aria-label="${thumbName(v)}">${thumb(v)}</button>`).join('')}</div>
       <div class="row spnav"><button class="btn" data-sp="prev" ${SP.i === 0 ? 'disabled' : ''}>\u2039 Previous</button>
+        <button class="btn" data-sp="spotify" aria-label="Play on Spotify" title="Play on Spotify"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z"/></svg></button>
         <button class="btn" data-sp="lyrics">Lyrics</button>
         <button class="btn" data-sp="next" ${SP.i === tracks.length - 1 ? 'disabled' : ''}>Next \u203a</button></div>`;
   }
@@ -1589,6 +1603,16 @@ function renderSpin() {
       <div id="spring">${ring(albumScore(a), '')}</div></div>
     <div class="dots">${tracks.map((x, k) => `<i class="${x.score === '' ? '' : x.score === 0 ? 'd0' : x.score === 0.5 ? 'd5' : 'd1'}${k === SP.i ? ' cur' : ''}"></i>`).join('')}</div>
     <div class="spbody">${mid}</div>`;
+  spinAutoPlay();
+}
+/** With Spotify connected, Listen & rate follows along: each new track starts playing. */
+function spinAutoPlay() {
+  const s = spotify();
+  if (!s || !s.access || !LS.get('spAuto', true) || SP.flip || SP.finished || SP.el.hidden) return;
+  const key = SP.a.row + ':' + SP.i;
+  if (SP.played === key) return;
+  SP.played = key;
+  playOnSpotify('track', SP.a, S.tracks[SP.a.id][SP.i], true);
 }
 function spinGo(j) {
   const tracks = S.tracks[SP.a.id];
@@ -1625,11 +1649,175 @@ function spinClick(e) {
   else if (act === 'next') spinGo(SP.i + 1);
   else if (act === 'continue') { SP.flip = null; renderSpin(); }
   else if (act === 'lyrics') openLyrics(SP.a, SP.i);
+  else if (act === 'spotify') playOnSpotify('track', SP.a, S.tracks[SP.a.id][SP.i]);
   else if (act === 'next-album') {
     const n = nextAlbumAfter(SP.a);
     SP.el.hidden = true; document.body.style.overflow = '';
     if (n) { history.replaceState(route, ''); go({ tab: route.tab, band: route.band, album: n.row }, true); } else history.back();
   }
+}
+
+/* ================================================================ Spotify */
+/* Without setup, play buttons open the song's search in the Spotify app (free or Premium).
+   With Spotify connected (Premium; the app owner's free developer Client ID), they start the exact track playing. */
+
+const spotify = () => LS.get('spotify', null);            // { clientId, access, refresh, exp }
+const appBase = () => location.origin + location.pathname.replace(/[^/]*$/, '');
+const spSearchUrl = q => 'https://open.spotify.com/search/' + encodeURIComponent(q.trim());
+const leadArtist = (a, t) => (t && t.artist ? splitArtists(t.artist)[0] : (isComp(a) ? '' : a.bands[0])) || '';
+const plainTitle = a => a.title.replace(/\s*\[[^\]]*\](\s*#\d+)?$/, '');
+const trackQuery = (a, t) => `${leadArtist(a, t)} ${t.title}`;
+const albumQuery = a => `${isComp(a) ? '' : a.bands[0]} ${plainTitle(a)}`;
+
+function openExternal(url) {
+  const l = document.createElement('a');
+  l.href = url; l.target = '_blank'; l.rel = 'noopener';
+  document.body.appendChild(l); l.click(); l.remove();
+}
+function b64url(bytes) {
+  let s = ''; bytes.forEach(b => s += String.fromCharCode(b));
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** Sign in with Spotify (PKCE: no secret needed in the app). */
+async function spConnect(clientId) {
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+  LS.set('spPending', { clientId, verifier, at: Date.now() });
+  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: clientId, response_type: 'code', redirect_uri: appBase(), code_challenge_method: 'S256', code_challenge: challenge,
+    scope: 'user-modify-playback-state user-read-playback-state'
+  });
+}
+async function spTokenCall(params) {
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params)
+  });
+  return r.json();
+}
+/** Back from Spotify's sign-in page with ?code=... */
+async function spFinishLogin() {
+  const p = new URLSearchParams(location.search), code = p.get('code'), err = p.get('error');
+  if (!code && !err) return false;
+  history.replaceState(null, '', location.pathname);
+  const pend = LS.get('spPending', null);
+  LS.set('spPending', null);
+  if (err || !pend) { toast('Spotify wasn’t connected' + (err ? ' (' + err + ')' : '')); return true; }
+  try {
+    const j = await spTokenCall({ grant_type: 'authorization_code', code, redirect_uri: appBase(), client_id: pend.clientId, code_verifier: pend.verifier });
+    if (!j.access_token) throw new Error(j.error_description || j.error || 'no token');
+    LS.set('spotify', { clientId: pend.clientId, access: j.access_token, refresh: j.refresh_token, exp: Date.now() + (j.expires_in - 60) * 1000 });
+    toast('Spotify connected. Play buttons now start the song.');
+  } catch (e) { toast('Spotify wasn’t connected: ' + e.message); }
+  return true;
+}
+async function spToken() {
+  const s = spotify();
+  if (!s || !s.access) return null;
+  if (Date.now() < s.exp) return s.access;
+  try {
+    const j = await spTokenCall({ grant_type: 'refresh_token', refresh_token: s.refresh, client_id: s.clientId });
+    if (!j.access_token) throw new Error('expired');
+    LS.set('spotify', Object.assign(s, { access: j.access_token, refresh: j.refresh_token || s.refresh, exp: Date.now() + (j.expires_in - 60) * 1000 }));
+    return j.access_token;
+  } catch (e) {
+    LS.set('spotify', Object.assign(s, { access: null }));
+    return null;
+  }
+}
+async function spApi(path, opts) {
+  const tok = await spToken();
+  if (!tok) throw new Error('reconnect');
+  opts = opts || {};
+  const headers = { Authorization: 'Bearer ' + tok };
+  if (opts.body) headers['Content-Type'] = 'application/json';
+  return fetch('https://api.spotify.com/v1' + path, Object.assign({}, opts, { headers }));
+}
+
+/** The exact track (or album) on Spotify, matched by title and artist. */
+async function spFind(kind, a, t) {
+  const artist = kind === 'track' ? leadArtist(a, t) : (isComp(a) ? '' : a.bands[0]);
+  const name = kind === 'track' ? t.title : plainTitle(a);
+  const nn = normTitle(name.replace(/\(.*?\)|\[.*?\]/g, ' ')) || normTitle(name), na = normName(artist);
+  const near = (x, y) => x && y && (x === y || (Math.min(x.length, y.length) > 3 && (x.includes(y) || y.includes(x))));
+  const queries = [`${kind}:${name}` + (artist ? ` artist:${artist}` : ''), `${artist} ${name}`];
+  let loose = null;
+  for (const q of queries) {
+    const r = await spApi(`/search?type=${kind}&limit=10&q=${encodeURIComponent(q.trim())}`);
+    if (r.status === 401) throw new Error('reconnect');
+    if (!r.ok) continue;
+    const items = (((await r.json())[kind + 's'] || {}).items) || [];
+    for (const it of items) {
+      if (!it) continue;
+      const titleOk = near(normTitle(it.name.replace(/\(.*?\)|\[.*?\]/g, ' ')) || normTitle(it.name), nn) || normTitle(it.name) === normTitle(name);
+      const artistOk = !na || (it.artists || []).some(x => near(normName(x.name), na));
+      const hit = { uri: it.uri, url: (it.external_urls || {}).spotify || '', name: it.name };
+      if (titleOk && artistOk) return hit;
+      if (titleOk && !loose) loose = hit;
+    }
+  }
+  return loose;
+}
+
+/** Play button: start the song on Spotify, or open it there. */
+async function playOnSpotify(kind, a, t, quiet) {
+  const searchUrl = kind === 'track' ? spSearchUrl(trackQuery(a, t)) : spSearchUrl(albumQuery(a));
+  const s = spotify();
+  if (!s || !s.access) { if (!quiet) openExternal(searchUrl); return; }
+  if (!navigator.onLine) { if (!quiet) toast('You’re offline.'); return; }
+  try {
+    const hit = await spFind(kind, a, t);
+    if (!hit) { if (!quiet) toast('Couldn’t find it on Spotify', { label: 'Search', run: () => openExternal(searchUrl) }, 7000); return; }
+    const body = JSON.stringify(kind === 'track' ? { uris: [hit.uri] } : { context_uri: hit.uri });
+    let r = await spApi('/me/player/play', { method: 'PUT', body });
+    if (r.status === 404) {
+      // Spotify is open but idle: aim at this phone (or the first device) directly
+      const d = await spApi('/me/player/devices');
+      const devs = d.ok ? ((await d.json()).devices || []) : [];
+      const dev = devs.find(x => /smartphone/i.test(x.type)) || devs[0];
+      if (dev) r = await spApi('/me/player/play?device_id=' + encodeURIComponent(dev.id), { method: 'PUT', body });
+    }
+    if (r.ok) { if (!quiet) toast('Playing on Spotify: ' + hit.name); return; }
+    let reason = '';
+    try { reason = ((await r.json()).error || {}).reason || ''; } catch (e) {}
+    const msg = reason === 'PREMIUM_REQUIRED' ? 'Starting songs from the app needs Spotify Premium.'
+      : r.status === 404 ? 'Open the Spotify app once, then tap play again.' : 'Spotify couldn’t start it.';
+    if (!quiet) toast(msg, { label: 'Open in Spotify', run: () => openExternal(hit.url || searchUrl) }, 8000);
+  } catch (e) {
+    if (!quiet) toast(e.message === 'reconnect' ? 'Reconnect Spotify in Settings.' : 'Couldn’t reach Spotify.', { label: 'Search', run: () => openExternal(searchUrl) }, 8000);
+  }
+}
+
+function spotifyCard() {
+  const s = spotify(), on = s && s.access, auto = LS.get('spAuto', true);
+  return `<div class="card"><h2>Spotify</h2>
+    <p class="muted small" style="margin-top:0">The ▶ next to each track opens that song in Spotify (free or Premium). Connect below to make it start
+      playing with one tap instead. That needs Spotify Premium.</p>
+    ${on ? `<div class="kv"><span>Status</span><span style="color:#1DB954">Connected</span></div>
+      <label class="kv" style="cursor:pointer"><span>Listen &amp; rate plays each track</span><input type="checkbox" id="spauto" ${auto ? 'checked' : ''}></label>
+      <button class="btn" id="spoff" style="margin-top:10px">Disconnect Spotify</button>`
+    : `<details class="small"><summary style="cursor:pointer;color:var(--accent);font-weight:600">Set up one-tap play (Premium)</summary>
+      <ol class="steps small">
+        <li>At <b>developer.spotify.com/dashboard</b> (signed in with a Premium account), tap <b>Create app</b>.</li>
+        <li>Redirect URI: <span style="user-select:all;color:var(--text)">${esc(appBase())}</span>. Tick <b>Web API</b>. Save.</li>
+        <li>In the app's <b>User Management</b>, add the Spotify email of each person using this app (up to 5).</li>
+        <li>Copy the <b>Client ID</b> and paste it here.</li>
+      </ol></details>
+      <div class="field" style="margin-top:10px"><label>Spotify Client ID</label><input id="spclient" autocomplete="off" value="${esc((s && s.clientId) || LS.get('spClientId', ''))}" placeholder="Paste the Client ID"></div>
+      <button class="btn" id="spconnect">Connect Spotify</button>`}</div>`;
+}
+function bindSpotifyCard() {
+  const c = $('#spconnect');
+  if (c) c.onclick = () => {
+    const id = ($('#spclient').value || '').trim();
+    if (!/^[0-9a-f]{32}$/i.test(id)) { toast('That doesn’t look like a Spotify Client ID (32 letters and numbers).'); return; }
+    LS.set('spClientId', id);
+    spConnect(id);
+  };
+  const off = $('#spoff');
+  if (off) off.onclick = () => { LS.set('spotify', null); toast('Spotify disconnected'); render(false); };
+  const au = $('#spauto');
+  if (au) au.onchange = () => LS.set('spAuto', au.checked);
 }
 
 /* ================================================================ clicks shared across screens */
@@ -1673,6 +1861,10 @@ $('#view').addEventListener('click', e => {
   if (e.target.closest('[data-taste-all]')) { S.tasteAll = true; $('#taste').innerHTML = tasteCard(); return; }
   const nx = e.target.closest('[data-next]');
   if (nx) { const n = nextAlbumAfter(S.byRow.get(Number(nx.dataset.next))); if (n) go({ tab: route.tab, band: route.band, album: n.row }); else toast('Nothing left to review here. Nice.'); return; }
+  const pb = e.target.closest('[data-play]');
+  if (pb) { const a = S.byRow.get(route.album); const t = a && (S.tracks[a.id] || [])[Number(pb.dataset.play)]; if (t) { buzz(); playOnSpotify('track', a, t); } return; }
+  const sa = e.target.closest('[data-spalbum]');
+  if (sa) { const a = S.byRow.get(Number(sa.dataset.spalbum)); if (a) playOnSpotify('album', a); return; }
   const hb = e.target.closest('[data-hide]');
   if (hb) { const a = S.byRow.get(Number(hb.dataset.hide)); if (a) hideAlbum(a); return; }
   const sh = e.target.closest('[data-share]');
@@ -1702,7 +1894,8 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
 /* ================================================================ start */
 
 (async function start() {
-  if (history.state && history.state.tab) route = history.state;   // reopened on the same screen
+  if (await spFinishLogin()) route = { tab: 'settings' };          // back from Spotify's sign-in page
+  else if (history.state && history.state.tab) route = history.state;   // reopened on the same screen
   history.replaceState(route, '');
   status();
   render();
