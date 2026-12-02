@@ -1,7 +1,7 @@
 /* Album Reviews - phone app. Talks to the Google Sheet through its Apps Script web app. */
 'use strict';
 
-const APP_VERSION = '7.0.0';
+const APP_VERSION = '8.0.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sortKey = s => s.toLowerCase().replace(/^the\s+/, '');
@@ -35,54 +35,218 @@ const IDB = {
   open() {
     if (this.db) return Promise.resolve(this.db);
     return new Promise((res, rej) => {
-      const r = indexedDB.open('album-reviews', 1);
-      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      const r = indexedDB.open('album-reviews', 2);
+      r.onupgradeneeded = () => {
+        if (!r.result.objectStoreNames.contains('kv')) r.result.createObjectStore('kv');
+        if (!r.result.objectStoreNames.contains('rel')) r.result.createObjectStore('rel');
+      };
       r.onsuccess = () => { this.db = r.result; res(this.db); };
       r.onerror = () => rej(r.error);
     });
   },
-  async get(k) {
+  async get(k) { return this.read('kv', k); },
+  async set(k, v) { return this.put('kv', k, v); },
+  async read(store, k) {
     const db = await this.open();
-    return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    return new Promise((res, rej) => { const q = db.transaction(store).objectStore(store).get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   },
-  async set(k, v) {
+  async put(store, k, v) {
     const db = await this.open();
-    return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); });
+    return new Promise((res, rej) => { const t = db.transaction(store, 'readwrite'); t.objectStore(store).put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); });
+  },
+  async all(store) {
+    const db = await this.open();
+    return new Promise((res, rej) => {
+      const out = {}, q = db.transaction(store).objectStore(store).openCursor();
+      q.onsuccess = () => { const c = q.result; if (c) { out[c.key] = c.value; c.continue(); } else res(out); };
+      q.onerror = () => rej(q.error);
+    });
+  },
+  async clear(store) {
+    const db = await this.open();
+    return new Promise((res, rej) => { const t = db.transaction(store, 'readwrite'); t.objectStore(store).clear(); t.oncomplete = res; t.onerror = () => rej(t.error); });
   }
 };
 
-/* ================================================================ API */
+/* ================================================================ Discogs (straight from the phone) */
 
-const API = {
-  conn() { return LS.get('conn', null); },
-  async get(action, params = {}) {
-    const c = this.conn(); if (!c) throw new Error('Not connected');
-    const q = new URLSearchParams(Object.assign({ action, key: c.key }, params));
-    return this.handle(await this.send(c.url + '?' + q.toString(), { redirect: 'follow' }));
+const DISCOGS = 'https://api.discogs.com';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const account = () => LS.get('account', null);           // { token, username }
+const keys = () => LS.get('keys', {});                   // { genius, audd } - stay on this phone
+
+/** One request at a time, about 55 a minute (Discogs allows 60 with a token). Urgent requests jump the queue. */
+const DG = {
+  q: [], busy: false, last: 0, gap: 1100,
+  get(path, urgent) {
+    return new Promise((resolve, reject) => {
+      const job = { path, resolve, reject };
+      if (urgent) this.q.unshift(job); else this.q.push(job);
+      this.pump();
+    });
   },
-  async post(action, body) {
-    const c = this.conn(); if (!c) throw new Error('Not connected');
-    // text/plain keeps this a "simple" request, which Apps Script accepts cross-origin
-    return this.handle(await this.send(c.url, { method: 'POST', redirect: 'follow', body: JSON.stringify(Object.assign({ action, key: c.key }, body)) }));
-  },
-  async send(url, opts) {
-    try { return await fetch(url, opts); }
-    catch (e) {
-      if (!navigator.onLine) throw new Error('You\u2019re offline.');
-      const dev = /\/dev(\?|$)/.test(url);
-      throw new Error(dev
-        ? 'This code points to the test (/dev) address. In the sheet, run Album Reviews > Connect phone app, paste the Web app URL ending in /exec, and use the new code.'
-        : 'Couldn\u2019t reach your sheet. Check the web app\u2019s access is set to \u201cAnyone\u201d (Deploy > Manage deployments), then run Album Reviews > Connect phone app again and use the new code.');
+  async pump() {
+    if (this.busy) return;
+    this.busy = true;
+    while (this.q.length) {
+      const j = this.q.shift();
+      try { j.resolve(await this.fetch(j.path, 0)); } catch (e) { j.reject(e); }
     }
+    this.busy = false;
   },
-  async handle(res) {
-    if (!res.ok) throw new Error('Sheet replied ' + res.status);
-    let j;
-    try { j = await res.json(); } catch (e) { throw new Error('The sheet didn’t answer. Check the web app is deployed with access set to “Anyone”.'); }
-    if (!j.ok) throw new Error(j.error || 'Something went wrong');
-    return j;
+  async fetch(path, tries, token) {
+    const wait = this.last + this.gap - Date.now();
+    if (wait > 0) await sleep(wait);
+    this.last = Date.now();
+    const tk = token || (account() || {}).token;
+    let res;
+    try {
+      res = await fetch(DISCOGS + path, { headers: tk ? { Authorization: 'Discogs token=' + tk } : {} });
+    } catch (e) {
+      if (!navigator.onLine) throw new Error('You’re offline.');
+      // Discogs's "slow down" reply has no CORS header, so it looks like a network error: wait, then retry
+      if (tries < 4) { await sleep(15000 * (tries + 1)); return this.fetch(path, tries + 1, token); }
+      throw new Error('Couldn’t reach Discogs. Try again in a minute.');
+    }
+    if (res.status === 429 && tries < 4) { await sleep(20000); return this.fetch(path, tries + 1, token); }
+    if (res.status === 401 || res.status === 403) throw new Error('Discogs didn’t accept the token. Check it in Settings.');
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error('Discogs replied ' + res.status + '. Try again in a minute.');
+    return res.json();
   }
 };
+
+/* ---------- names, formats, titles (same rules the sheet used) */
+
+const SINGLE_ACTS_WITH_COMMAS = ['Emerson, Lake & Palmer', 'Crosby, Stills, Nash & Young', 'Earth, Wind & Fire', 'Blood, Sweat & Tears',
+  'Peter, Paul And Mary', 'Sheena, Anika And Augusta', 'Defiance, Ohio', 'Tyler, The Creator', 'The World / Inferno Friendship Society',
+  'I Love You, I Love You', 'Nelly F/ Paul Wall, Ali & Gipp'];
+
+/** Turn a Discogs artist string into the list of bands on the release. */
+function splitBands(artist, folder) {
+  let s = String(artist || '').replace(/\s*\(\d+\)/g, '').replace(/\s+/g, ' ').trim();
+  if (!s) return [];
+  const isSplitFolder = /split/i.test(String(folder || ''));
+  const keep = [];
+  SINGLE_ACTS_WITH_COMMAS.forEach((name, i) => {
+    const re = new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    s = s.replace(re, m => { keep[i] = m; return '\u0000' + i + '\u0000'; });
+  });
+  let parts = s.split(/\s+\/\s+|\s+\|\s+|\s+•\s+|,\s+|\s+vs\.?\s+|\s+x\s+/i);
+  if (isSplitFolder) parts = [].concat(...parts.map(p => p.split(/\s+\+\s+|\s+plus\s+/i)));
+  const out = [];
+  parts.forEach(p => {
+    p = p.replace(/\u0000(\d+)\u0000/g, (m, i) => keep[i]).split(' = ')[0].trim();
+    if (p && !out.some(o => o.toLowerCase() === p.toLowerCase())) out.push(p);
+  });
+  return out;
+}
+const compRaw = (artist, folder) => /comp(il|li)ation|^comps?$/i.test(String(folder || '').trim()) || /^various\b/i.test(String(artist || '').trim());
+const defaultBands = (artist, title, folder) => compRaw(artist, folder) ? [String(title || '').trim()] : splitBands(artist, folder);
+
+/** "Artist / Artist" the way the Discogs CSV export writes it, without "(2)" suffixes. */
+function artistString(artists) {
+  artists = artists || [];
+  let out = '';
+  artists.forEach((a, i) => {
+    out += String(a.name || '').replace(/\s*\(\d+\)$/, '').trim();
+    if (i < artists.length - 1) {
+      const j = String(a.join || ',').trim();
+      out += j === ',' || j === '' ? ', ' : ' ' + j + ' ';
+    }
+  });
+  return out.replace(/\s+/g, ' ').trim();
+}
+function formatString(formats) {
+  return (formats || []).map(f => {
+    const q = Number(f.qty) > 1 ? f.qty + 'x' : '';
+    return [q + (f.name || '')].concat(f.descriptions || []).concat(f.text ? [f.text] : []).join(', ');
+  }).join(' + ');
+}
+function uniqueTitle(labels, artist, title, folder) {
+  let t = title;
+  if (labels.has(artist + '\u0001' + t)) {
+    t = title + ' [' + folder + ']';
+    let n = 2;
+    while (labels.has(artist + '\u0001' + t)) t = title + ' [' + folder + '] #' + (n++);
+  }
+  labels.add(artist + '\u0001' + t);
+  return t;
+}
+
+/* ---------- track lists: drop the CD / download copy of the same songs */
+
+const GENERIC_TITLES = /^(untitled|intro|outro|interlude|hidden track|silence|bonus track|\?+|-+)$/;
+function normTitle(t) {
+  return String(t).toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/&/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+function medium(pos) {
+  if (/^[A-Z]{1,2}\d*[A-Z]?$/.test(pos)) return 'vinyl';
+  return pos.replace(/\d+[A-Z]?$/, '').replace(/[-.\s]+$/, '').replace(/\d+$/, '');
+}
+function dedupeTracks(list) {
+  const seen = new Set(), firstMedium = {};
+  return list.filter(t => {
+    const k = normTitle(t.title), pos = String(t.pos).trim().toUpperCase(), med = medium(pos);
+    if (GENERIC_TITLES.test(k) || !k) {
+      const g = k + '#' + pos;
+      if (seen.has(g)) return false;
+      if (firstMedium[k] !== undefined && firstMedium[k] !== med) return false;
+      if (firstMedium[k] === undefined) firstMedium[k] = med;
+      seen.add(g); return true;
+    }
+    if (seen.has(k)) return false;
+    seen.add(k); return true;
+  });
+}
+
+/** Everything the app keeps from one Discogs release: tracks (with their own artists), credits, cover. */
+function parseRelease(d) {
+  const raw = [];
+  (d.tracklist || []).forEach(t => {
+    if (t.type_ === 'heading') return;
+    const ta = artistString(t.artists);
+    if (t.type_ === 'index' && t.sub_tracks && t.sub_tracks.length) {
+      t.sub_tracks.forEach(s => raw.push({ pos: String(s.position || ''), title: String(s.title || ''), artist: artistString(s.artists) || ta }));
+    } else {
+      raw.push({ pos: String(t.position || ''), title: String(t.title || ''), artist: ta });
+    }
+  });
+  const img = (d.images || [])[0];
+  return { tracks: dedupeTracks(raw), credits: buildCredits(d), cover: img ? (img.uri || img.uri150 || '') : '',
+    genres: d.genres || [], styles: d.styles || [], at: Date.now() };
+}
+
+function buildCredits(d) {
+  const clean = s => String(s || '').replace(/\s*\(\d+\)$/, '').replace(/\*$/, '').trim();
+  const people = {}, order = [];
+  const add = (x, tracks) => {
+    const name = clean(x.anv || x.name), role = String(x.role || '').trim();
+    if (!name || !role) return;
+    if (!people[name]) { people[name] = {}; order.push(name); }
+    role.split(/,\s*(?![^[]*\])/).forEach(r => {
+      r = r.trim(); if (!r) return;
+      const set = people[name][r] || (people[name][r] = []);
+      String(tracks || x.tracks || '').split(/,\s*/).filter(String).forEach(t => { if (set.indexOf(t) < 0) set.push(t); });
+    });
+  };
+  (d.extraartists || []).forEach(x => add(x, x.tracks));
+  (d.tracklist || []).forEach(t => {
+    (t.extraartists || []).forEach(x => add(x, t.position));
+    (t.sub_tracks || []).forEach(st => (st.extraartists || []).forEach(x => add(x, st.position)));
+  });
+  return {
+    released: String(d.released_formatted || d.released || ''), country: String(d.country || ''),
+    labels: (d.labels || []).map(l => clean(l.name) + (l.catno && !/^none$/i.test(l.catno) ? ' – ' + l.catno : '')),
+    companies: (d.companies || []).map(c => ({ type: String(c.entity_type_name || ''), name: clean(c.name) })).filter(c => c.name),
+    credits: order.map(n => ({ name: n, roles: Object.keys(people[n]).map(r => ({ role: r, tracks: people[n][r].join(', ') })) })),
+    notes: String(d.notes || '').replace(/\[url=[^\]]*\]([\s\S]*?)\[\/url\]/g, '$1').replace(/\[(?:a|l|r|m)=([^\]]*)\]/g, '$1')
+      .replace(/\[(?:a|l|r|m)\d+\]/g, '').replace(/\[\/?(?:b|i|u)\]/g, '').replace(/[ \t]{2,}/g, ' ').trim().slice(0, 2000),
+    url: String(d.uri || '')
+  };
+}
+
+/* ---------- moving your scores from the old Google Sheet (one time) */
 
 function parseCode(code) {
   code = String(code || '').trim().replace(/\s+/g, '');
@@ -98,14 +262,57 @@ function parseCode(code) {
   return { url, key };
 }
 
+async function importFromSheet(code) {
+  const c = parseCode(code);
+  let j;
+  try {
+    const res = await fetch(c.url + '?' + new URLSearchParams({ action: 'all', key: c.key }), { redirect: 'follow' });
+    j = await res.json();
+  } catch (e) { throw new Error('Couldn’t reach the sheet. Check the code and that the web app is still deployed.'); }
+  if (!j.ok) throw new Error(j.error || 'The sheet said no.');
+  let scores = 0, notes = 0;
+  Object.keys(j.tracks || {}).forEach(id => j.tracks[id].forEach(r => {
+    if (r[3] === '' || r[3] === null || r[3] === undefined) return;
+    S.scores[id + '|' + r[1] + '|' + r[2]] = Number(r[3]); scores++;
+  }));
+  (j.albums || []).forEach(a => {
+    if (!a.note) return;
+    const mine = S.albums.find(x => x.id === String(a.id) && !S.notes[x.row]);
+    if (mine) { S.notes[mine.row] = a.note; notes++; }
+  });
+  await IDB.set('scores', S.scores); await IDB.set('notes', S.notes);
+  rebuild();
+  return { scores, notes };
+}
+
+/* ---------- backups */
+
+function exportBackup() {
+  const data = { app: 'album-reviews', version: 1, username: (account() || {}).username || '', at: new Date().toISOString(), scores: S.scores, notes: S.notes };
+  const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob), link = document.createElement('a');
+  link.href = url; link.download = 'album-reviews-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  LS.set('lastBackup', Date.now());
+}
+async function importBackup(file) {
+  const d = JSON.parse(await file.text());
+  if (d.app !== 'album-reviews' || !d.scores) throw new Error('That isn’t an Album Reviews backup file.');
+  Object.assign(S.scores, d.scores); Object.assign(S.notes, d.notes || {});
+  await IDB.set('scores', S.scores); await IDB.set('notes', S.notes);
+  rebuild();
+  return Object.keys(d.scores).length;
+}
+
 /* ================================================================ state */
 
 const S = {
   albums: [], byRow: new Map(), tracks: {}, byBand: {}, at: 0,
-  queue: LS.get('queue', []), history: LS.get('history', []),
+  rel: {}, scores: {}, notes: {}, history: LS.get('history', []),
   folder: LS.get('folder', 'All'), sort: LS.get('sort', 'az'), q: '',
-  online: navigator.onLine, flushing: false, loading: false, lastError: '',
-  nextPick: null, bandLimit: 120, status: LS.get('status', 'all'), credits: {}, lyrics: {}, taste: LS.get('taste', 'decade'), tasteAll: false
+  loading: false, prefetching: false, loadMsg: '', lastError: '',
+  nextPick: null, bandLimit: 120, status: LS.get('status', 'all'), lyrics: {}, taste: LS.get('taste', 'decade'), tasteAll: false
 };
 
 const isComp = a => a.comp != null ? !!a.comp : (/comp(il|li)ation|^comps?$/i.test(String(a.folder || '').trim()) || /^various\b/i.test(String(a.artist || '').trim()));
@@ -129,43 +336,62 @@ function recount(a) {
   t.forEach(x => { if (x.score !== '') { a.rated++; a.sum += x.score; } });
 }
 
-/** snapshot from the sheet -> memory, with any not-yet-synced taps applied on top */
-function load(snap) {
-  S.albums = snap.albums || [];
-  S.tracks = {};
-  Object.keys(snap.tracks || {}).forEach(id => {
-    S.tracks[id] = snap.tracks[id].map(r => Array.isArray(r) ? { row: r[0], pos: r[1], title: r[2], score: r[3] === '' ? '' : Number(r[3]), artist: r[4] || '' } : r);
+const skey = (id, t) => id + '|' + t.pos + '|' + t.title;
+
+/** release data + your scores -> the track lists the screens use */
+function applyRelease(id) {
+  const r = S.rel[id]; if (!r) return;
+  S.tracks[id] = r.tracks.map(t => {
+    const v = S.scores[skey(id, t)];
+    return { pos: t.pos, title: t.title, artist: t.artist || '', score: v === undefined ? '' : v };
   });
-  S.at = snap.at || 0;
-  S.queue.forEach(op => {
-    const t = (S.tracks[op.id] || []).find(x => x.title === op.title && x.pos === op.pos);
-    if (t) t.score = op.value;
+}
+function rebuild() {
+  S.tracks = {};
+  Object.keys(S.rel).forEach(applyRelease);
+  S.albums.forEach(a => {
+    a.note = S.notes[a.row] || '';
+    const r = S.rel[a.id];
+    if (r) { if (r.cover && !a.cover) a.cover = r.cover; if (r.styles && r.styles.length && !(a.styles || []).length) a.styles = r.styles; }
   });
   index();
-  S.queue.filter(op => op.type === 'note').forEach(op => { const a = S.byRow.get(op.row); if (a && a.id === op.id) a.note = op.note; });
 }
 
-let saveTimer;
-function saveSnapshot() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    const tracks = {};
-    Object.keys(S.tracks).forEach(id => tracks[id] = S.tracks[id].map(t => t.artist ? [t.row, t.pos, t.title, t.score, t.artist] : [t.row, t.pos, t.title, t.score]));
-    IDB.set('snapshot', { albums: S.albums.map(({ n, rated, sum, ...a }) => a), tracks, at: S.at }).catch(() => {});
-  }, 800);
-}
-
-async function refresh(silent) {
-  if (!API.conn() || S.loading) return;
-  S.loading = true; status();
+/** Your whole collection from Discogs (100 records per request). */
+async function loadCollection(silent) {
+  const acct = account();
+  if (!acct || S.loading) return;
+  if (!navigator.onLine) { if (!silent) toast('You’re offline.'); return; }
+  S.loading = true; S.loadMsg = 'Loading…'; status();
   try {
-    await flush();
-    const snap = await API.get('all');
-    load(snap);
-    saveSnapshot();
+    const u = encodeURIComponent(acct.username);
+    const fl = await DG.get(`/users/${u}/collection/folders`, true);
+    const folders = {};
+    ((fl && fl.folders) || []).forEach(f => folders[f.id] = f.name);
+    const items = [];
+    let page = 1, pages = 1;
+    do {
+      const d = await DG.get(`/users/${u}/collection/folders/0/releases?per_page=100&sort=artist&sort_order=asc&page=${page}`, true);
+      ((d && d.releases) || []).forEach(x => items.push(x));
+      pages = (d && d.pagination && d.pagination.pages) || 1;
+      S.loadMsg = `Loading ${Math.min(page * 100, (d && d.pagination && d.pagination.items) || 0)}/${(d && d.pagination && d.pagination.items) || '?'}`; status();
+      page++;
+    } while (page <= pages);
+    const labels = new Set();
+    S.albums = items.map(it => {
+      const b = it.basic_information || {}, artist = artistString(b.artists);
+      const folder = folders[it.folder_id] || 'Uncategorized';
+      const title = uniqueTitle(labels, artist, String(b.title || '').trim(), folder);
+      return { row: it.instance_id, id: String(it.id), artist, title, year: b.year ? String(b.year) : '', folder,
+        format: formatString(b.formats), bands: defaultBands(artist, title, folder), comp: compRaw(artist, folder),
+        genres: b.genres || [], styles: b.styles || [], cover: b.cover_image || '', added: it.date_added || '' };
+    });
+    S.at = Date.now();
+    await IDB.set('collection', { albums: S.albums, at: S.at, username: acct.username });
+    rebuild();
     S.lastError = '';
     render();
-    if (!silent) toast('Up to date with your sheet');
+    if (!silent) toast(`${fmtN(S.albums.length)} records loaded from Discogs`);
   } catch (e) {
     S.lastError = e.message;
     if (!silent || !S.albums.length) toast(e.message);
@@ -173,9 +399,40 @@ async function refresh(silent) {
   } finally {
     S.loading = false; status();
   }
+  prefetch();
 }
 
-/* ================================================================ scores + offline queue */
+/** One release's track list and credits (cached on the phone after the first time). */
+async function getRelease(id, urgent) {
+  if (S.rel[id]) return S.rel[id];
+  const d = await DG.get('/releases/' + encodeURIComponent(id), urgent);
+  const r = d ? parseRelease(d) : { tracks: [], credits: null, cover: '', genres: [], styles: [], at: Date.now(), missing: true };
+  S.rel[id] = r;
+  IDB.put('rel', id, r).catch(() => {});
+  applyRelease(id);
+  S.albums.filter(a => a.id === id).forEach(a => { if (r.cover && !a.cover) a.cover = r.cover; recount(a); });
+  return r;
+}
+
+/** Quietly downloads every track list while the app is open (needed for song search, splits and "What's playing?"). */
+async function prefetch() {
+  if (S.prefetching || !account()) return;
+  S.prefetching = true; status();
+  try {
+    const ids = [...new Set(S.albums.map(a => a.id))].filter(id => !S.rel[id]);
+    for (const id of ids) {
+      if (!navigator.onLine || !account()) break;
+      while (document.visibilityState !== 'visible') await sleep(3000);
+      if (S.rel[id]) continue;
+      try { await getRelease(id, false); } catch (e) { if (/token/.test(e.message)) break; await sleep(5000); }
+      status();
+    }
+  } finally {
+    S.prefetching = false; status();
+  }
+}
+
+/* ================================================================ scores + notes (saved on this phone) */
 
 const albumScore = a => a.rated > 0 && a.n > 0 ? a.sum / a.n : null;
 
@@ -206,67 +463,47 @@ function bandScore(b) {
 
 function setScore(a, t, value) {
   t.score = value;
-  recount(a);
-  S.queue = S.queue.filter(op => !(op.id === a.id && op.title === t.title && op.pos === t.pos));
-  S.queue.push({ uid: Date.now() + '-' + Math.random().toString(36).slice(2, 7), id: a.id, title: t.title, pos: t.pos, value });
-  LS.set('queue', S.queue);
+  const k = skey(a.id, t);
+  if (value === '') delete S.scores[k]; else S.scores[k] = value;
+  S.albums.forEach(x => { if (x.id === a.id) recount(x); });     // other copies of the same release
   S.history = [{ row: a.row, ts: Date.now() }].concat(S.history.filter(h => h.row !== a.row)).slice(0, 40);
   LS.set('history', S.history);
-  saveSnapshot();
-  status();
-  clearTimeout(flushTimer);
-  flushTimer = setTimeout(flush, 1200);       // group quick taps into one save
+  clearTimeout(scoreTimer);
+  scoreTimer = setTimeout(() => IDB.set('scores', S.scores).catch(() => toast('Couldn’t save on this phone. Is storage full?')), 250);
 }
+let scoreTimer;
 
-function queueNote(a, note) {
+function saveNote(a, note) {
   if ((a.note || '') === note) return;
   a.note = note;
-  S.queue = S.queue.filter(op => !(op.type === 'note' && op.id === a.id && op.row === a.row));
-  S.queue.push({ uid: Date.now() + '-' + Math.random().toString(36).slice(2, 7), type: 'note', id: a.id, row: a.row, note });
-  LS.set('queue', S.queue);
-  saveSnapshot(); status();
-  clearTimeout(flushTimer);
-  flushTimer = setTimeout(flush, 1200);
-}
-
-let flushTimer;
-async function flush() {
-  if (S.flushing || !S.queue.length || !API.conn() || !navigator.onLine) { status(); return; }
-  S.flushing = true; status();
-  const batch = S.queue.slice(0, 200);
-  try {
-    const res = await API.post('scores', { ops: batch });
-    const done = new Set(res.results.map(r => r.uid));
-    const lost = res.results.filter(r => !r.ok);
-    S.queue = S.queue.filter(op => !done.has(op.uid));
-    LS.set('queue', S.queue);
-    if (lost.length) toast(lost.length + ' score' + (lost.length > 1 ? 's' : '') + ' couldn’t be matched to a track. Refresh and try again.');
-    S.lastError = '';
-  } catch (e) {
-    S.lastError = e.message;
-  } finally {
-    S.flushing = false; status();
-    if (S.queue.length && !S.lastError) setTimeout(flush, 300);
-  }
+  if (note) S.notes[a.row] = note; else delete S.notes[a.row];
+  IDB.set('notes', S.notes).catch(() => {});
 }
 
 function status() {
   const c = $('#syncChip');
-  if (!API.conn()) { c.className = 'sync off'; c.textContent = 'Not connected'; return; }
-  if (!navigator.onLine) { c.className = 'sync off'; c.textContent = S.queue.length ? `Offline · ${S.queue.length} to sync` : 'Offline'; return; }
-  if (S.flushing || S.loading) { c.className = 'sync wait'; c.textContent = 'Syncing…'; return; }
-  if (S.queue.length) { c.className = 'sync wait'; c.textContent = `${S.queue.length} to sync`; return; }
-  if (S.lastError) { c.className = 'sync off'; c.textContent = 'Sync problem'; return; }
+  if (!account()) { c.className = 'sync off'; c.textContent = 'Not connected'; return; }
+  if (S.loading) { c.className = 'sync wait'; c.textContent = S.loadMsg || 'Loading…'; return; }
+  if (!navigator.onLine) { c.className = 'sync off'; c.textContent = 'Offline'; return; }
+  if (S.prefetching) {
+    const total = new Set(S.albums.map(a => a.id)).size, have = Object.keys(S.rel).length;
+    c.className = 'sync wait'; c.textContent = `Tracks ${fmtN(have)}/${fmtN(total)}`; return;
+  }
+  if (S.lastError) { c.className = 'sync off'; c.textContent = 'Discogs problem'; return; }
   c.className = 'sync ok'; c.textContent = 'Saved';
 }
 $('#syncChip').onclick = () => {
-  if (S.lastError) toast(S.lastError);
-  if (navigator.onLine) refresh(false); else toast('You’re offline. Scores are kept on this phone and sync when you’re back online.');
+  if (!account()) { go({ tab: 'settings' }); return; }
+  if (S.lastError) { toast(S.lastError); return; }
+  if (S.prefetching) { toast('Downloading track lists from Discogs in the background. Scores are saved on this phone as you tap.'); return; }
+  toast('Your scores are saved on this phone. Back them up from Settings now and then.');
 };
-window.addEventListener('online', () => { S.online = true; flush(); status(); });
-window.addEventListener('offline', () => { S.online = false; status(); });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { flush(); if (Date.now() - S.at > 10 * 60 * 1000) refresh(true); } });
-setInterval(flush, 30000);
+window.addEventListener('online', () => { status(); prefetch(); });
+window.addEventListener('offline', status);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && account() && Date.now() - S.at > 6 * 3600 * 1000) loadCollection(true);   // new records show up on their own
+});
+
 
 /* ================================================================ colors + small parts */
 
@@ -341,7 +578,7 @@ function render(scrollTop) {
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === route.tab));
   $('#backBtn').hidden = !(route.band || route.album);
   const v = $('#view');
-  if (!API.conn() && route.tab !== 'settings') { $('#title').textContent = 'Welcome'; v.innerHTML = welcome(); bindWelcome(); }
+  if (!account() && route.tab !== 'settings') { $('#title').textContent = 'Welcome'; v.innerHTML = welcome(); bindWelcome(); }
   else if (route.album) renderAlbum(v);
   else if (route.band) renderBand(v);
   else if (route.tab === 'library') renderLibrary(v);
@@ -354,34 +591,41 @@ function render(scrollTop) {
 
 function welcome() {
   return `<div class="card" style="margin-top:8px">
-    <div class="row" style="margin-bottom:12px">${ring(null, 'l', '♫')}<div><div style="font-size:20px;font-weight:800">Album Reviews</div>
+    <div class="row" style="margin-bottom:12px">${ring(null, 'l', '\u266b')}<div><div style="font-size:20px;font-weight:800">Album Reviews</div>
     <div class="muted small">Score your records track by track.</div></div></div>
+    <p class="small" style="margin-top:0">Connect your Discogs account to load your collection. Everyone uses their own account, and scores stay on this phone.</p>
     <ol class="steps small">
-      <li>Open your Album Reviews Google Sheet on a computer.</li>
-      <li>Choose <b>Album Reviews &gt; Connect phone app</b>.</li>
-      <li>Copy the code (or email it to yourself) and paste it here.</li>
+      <li>Sign in at <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener" style="color:var(--accent)">discogs.com/settings/developers</a>.</li>
+      <li>Tap <b>Generate new token</b> and copy it.</li>
+      <li>Paste it here.</li>
     </ol>
-    <div class="field" style="margin-top:14px"><label>Connection code</label><textarea id="code" placeholder="Paste the code here"></textarea></div>
-    <button class="btn primary" id="connect" style="width:100%">Connect</button>
+    <div class="field" style="margin-top:14px"><label>Discogs personal access token</label><input id="dtoken" type="password" autocomplete="off" placeholder="Paste your token"></div>
+    <button class="btn primary" id="connect" style="width:100%">Connect Discogs</button>
   </div>`;
 }
 function bindWelcome() {
-  const btn = $('#connect');
+  const btn = $('#connect'); if (!btn) return;
   btn.onclick = async () => {
-    let c;
-    try { c = parseCode($('#code').value); } catch (e) { toast(e.message); return; }
-    btn.disabled = true; btn.textContent = 'Connecting…';
-    const prev = API.conn();
-    LS.set('conn', c);
+    const token = ($('#dtoken').value || '').trim();
+    if (!token) { toast('Paste your Discogs token first.'); return; }
+    if (!navigator.onLine) { toast('You\u2019re offline.'); return; }
+    btn.disabled = true; btn.textContent = 'Connecting\u2026';
     try {
-      await API.get('ping');
-      toast('Connected. Loading your collection…');
+      const me = await DG.fetch('/oauth/identity', 0, token);
+      if (!me || !me.username) throw new Error('Discogs didn\u2019t accept the token.');
+      const prev = account();
+      if (prev && prev.username !== me.username) {            // a different person: start them fresh
+        S.albums = []; S.scores = {}; S.notes = {}; S.rel = {}; S.tracks = {};
+        await IDB.set('scores', {}); await IDB.set('notes', {}); await IDB.set('collection', null); await IDB.clear('rel');
+      }
+      LS.set('account', { token, username: me.username });
+      toast('Connected as ' + me.username + '. Loading your collection\u2026');
       go({ tab: 'home' }, true);
-      await refresh(true);
+      try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
+      await loadCollection(true);
     } catch (e) {
-      LS.set('conn', prev);
       toast(e.message);
-      btn.disabled = false; btn.textContent = 'Connect';
+      btn.disabled = false; btn.textContent = 'Connect Discogs';
     }
   };
 }
@@ -390,7 +634,7 @@ function bindWelcome() {
 
 function renderHome(v) {
   $('#title').textContent = 'Album Reviews';
-  if (!S.albums.length) { v.innerHTML = S.loading || API.conn() ? '<div class="empty"><div class="spinner"></div>Loading your collection…</div>' : ''; return; }
+  if (!S.albums.length) { v.innerHTML = S.loading || account() ? '<div class="empty"><div class="spinner"></div>Loading your collection…</div>' : ''; return; }
 
   const total = S.albums.length;
   const full = S.albums.filter(a => a.n && a.rated === a.n);
@@ -438,7 +682,7 @@ function renderHome(v) {
     ${topBands.length ? `<div class="card list"><h2>Top bands</h2>${topBands.map((b, i) => `
       <button class="item" style="width:100%;text-align:left" data-band="${esc(b[0])}"><span class="rank">${i + 1}</span>
       <span class="grow"><span class="ellip" style="display:block">${esc(b[0])}</span><span class="muted small">${b[2]} album${b[2] === 1 ? '' : 's'} reviewed</span></span>${pill(b[1])}</button>`).join('')}</div>` : ''}
-    <p class="muted small" style="text-align:center">${S.at ? 'Last loaded from your sheet ' + timeAgo(S.at) : ''}</p>`;
+    <p class="muted small" style="text-align:center">${S.at ? 'Collection loaded from Discogs ' + timeAgo(S.at) : ''}</p>`;
 
   const sh = $('#shuffle'); if (sh) sh.onclick = () => { pickNext(); buzz(); renderHome(v); };
 }
@@ -633,14 +877,14 @@ function renderAlbum(v) {
     <div id="done">${st.n && st.rated === st.n ? doneCard(a) : ''}</div>
     <div class="card notes"><h2>Your notes</h2>
       <textarea id="note" rows="3" placeholder="Standout tracks, pressing quality, where you bought it…">${esc(a.note || '')}</textarea>
-      <div class="muted small" id="noteState">Saved to the Notes column in your sheet.</div></div>
-    <div class="about" id="about">${S.credits[a.id] ? aboutHtml(S.credits[a.id]) : '<div class="meta">About this record: loading from Discogs\u2026</div>'}</div>`;
-  if (!S.credits[a.id]) loadCredits(a);
+      <div class="muted small" id="noteState">Saved on this phone.</div></div>
+    <div class="about" id="about">${S.rel[a.id] ? aboutHtml(S.rel[a.id].credits || {}) : '<div class="meta">About this record: loading from Discogs\u2026</div>'}</div>`;
+  if (!S.rel[a.id] && tracks) loadCredits(a);
   const ta = $('#note');
   let nt;
-  const saveNote = () => { clearTimeout(nt); queueNote(a, ta.value.trim()); $('#noteState').textContent = navigator.onLine ? 'Saved to the Notes column in your sheet.' : 'Saved on this phone. Syncs when you\u2019re online.'; };
-  ta.oninput = () => { clearTimeout(nt); $('#noteState').textContent = 'Typing…'; nt = setTimeout(saveNote, 1000); };
-  ta.onblur = saveNote;
+  const saveNote_ = () => { clearTimeout(nt); saveNote(a, ta.value.trim()); $('#noteState').textContent = 'Saved on this phone.'; };
+  ta.oninput = () => { clearTimeout(nt); $('#noteState').textContent = 'Typing\u2026'; nt = setTimeout(saveNote_, 800); };
+  ta.onblur = saveNote_;
   progress(a);
   if (!tracks) loadTracks(a);
   else if (route.hl != null) {
@@ -662,12 +906,9 @@ function trackRow(t, i, showArtist) {
     <span class="seg">${[0, 0.5, 1].map((v, k) => `<button class="s${['0', '5', '1'][k]}${on(v)}" data-v="${v}" aria-label="${thumbName(v)}" aria-pressed="${t.score === v}">${thumb(v)}</button>`).join('')}</span></div>`;
 }
 async function loadTracks(a) {
-  if (!navigator.onLine) { $('#tracks').innerHTML = '<div class="empty">This track list hasn’t been downloaded yet. Connect to the internet to load it.</div>'; return; }
+  if (!navigator.onLine) { $('#tracks').innerHTML = '<div class="empty">This track list hasn\u2019t been downloaded yet. Connect to the internet to load it.</div>'; return; }
   try {
-    const r = await API.get('tracks', { id: a.id, row: a.row });
-    S.tracks[a.id] = r.tracks.map(t => ({ row: t.row, pos: String(t.pos), title: String(t.title), score: t.score === '' ? '' : Number(t.score), artist: String(t.artist || '') }));
-    if (r.cover) a.cover = r.cover;
-    recount(a); saveSnapshot();
+    await getRelease(a.id, true);
     if (route.album === a.row) render();
   } catch (e) {
     if (route.album === a.row) $('#tracks').innerHTML = `<div class="empty">${esc(e.message)}</div>`;
@@ -688,44 +929,76 @@ function progress(a) {
 
 function renderSettings(v) {
   $('#title').textContent = 'Settings';
-  const c = API.conn();
+  const acct = account(), k = keys();
   const installed = window.matchMedia('(display-mode: standalone)').matches;
+  const total = new Set(S.albums.map(a => a.id)).size, have = Object.keys(S.rel).filter(id => S.albums.some(a => a.id === id)).length;
+  const lb = LS.get('lastBackup', 0), scored = Object.keys(S.scores).length;
   v.innerHTML = `
-    <div class="card"><h2>Your sheet</h2>
-      ${c ? `<div class="kv"><span>Status</span><span>${S.lastError ? 'Problem' : 'Connected'}</span></div>
+    <div class="card"><h2>Discogs</h2>
+      ${acct ? `<div class="kv"><span>Signed in as</span><span>${esc(acct.username)}</span></div>
         <div class="kv"><span>Records</span><span>${fmtN(S.albums.length)}</span></div>
-        <div class="kv"><span>Track lists loaded</span><span>${fmtN(Object.keys(S.tracks).length)}</span></div>
-        <div class="kv"><span>Waiting to sync</span><span>${S.queue.length}</span></div>
-        <div class="kv"><span>Last loaded</span><span>${S.at ? timeAgo(S.at) : '—'}</span></div>
+        <div class="kv"><span>Track lists downloaded</span><span>${fmtN(have)} of ${fmtN(total)}</span></div>
+        <div class="kv"><span>Collection loaded</span><span>${S.at ? timeAgo(S.at) : '\u2014'}</span></div>
         ${S.lastError ? `<p class="small" style="color:#ef9a9a">${esc(S.lastError)}</p>` : ''}
-        <div class="row" style="margin-top:12px;flex-wrap:wrap"><button class="btn" id="reload">Refresh from sheet</button></div>`
+        <p class="muted small">New records you add on Discogs show up on their own (checked every few hours), or reload now.</p>
+        <div class="row" style="flex-wrap:wrap;gap:8px"><button class="btn primary" id="reload">Reload collection</button></div>`
       : '<p class="muted">Not connected yet.</p>'}
-    </div>
-    ${c ? `<div class="card"><h2>New records</h2>
-      <p class="muted small" style="margin-top:0">Records you add on Discogs are picked up every night. Check now if you just bought something.</p>
-      <button class="btn primary" id="discogs">Check Discogs for new records</button></div>` : ''}
-    <div class="card"><h2>${c ? 'Change connection' : 'Connect'}</h2>
-      <div class="field"><label>Connection code (sheet: Album Reviews &gt; Connect phone app)</label><textarea id="code" placeholder="Paste the code here"></textarea></div>
-      <button class="btn" id="connect">${c ? 'Reconnect' : 'Connect'}</button></div>
+      <div class="field" style="margin-top:14px"><label>${acct ? 'Switch account or change token' : 'Discogs personal access token'}</label>
+        <input id="dtoken" type="password" autocomplete="off" placeholder="Token from discogs.com/settings/developers"></div>
+      <button class="btn" id="connect">${acct ? 'Use this token' : 'Connect Discogs'}</button>
+      ${acct ? '<p class="muted small" style="margin-bottom:0">Signing in with a different Discogs account starts that person fresh on this phone, so back up first.</p>' : ''}</div>
+
+    <div class="card"><h2>Lyrics (Genius)</h2>
+      <p class="muted small" style="margin-top:0">At genius.com/api-clients: <b>New API Client</b> (website and redirect URI can both be
+        <span style="user-select:all">${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}</span>), then <b>Generate Access Token</b>.</p>
+      <div class="field"><label>Client access token ${k.genius ? '(saved)' : ''}</label><input id="gtoken" type="password" autocomplete="off" placeholder="${k.genius ? 'Leave blank to keep it' : 'Paste the token'}"></div>
+      <button class="btn" id="savegenius">Save</button></div>
+
+    <div class="card"><h2>What\u2019s playing? (AudD)</h2>
+      <p class="muted small" style="margin-top:0">Sign up at dashboard.audd.io and copy your API token. The first 300 songs are free.</p>
+      <div class="field"><label>AudD API token ${k.audd ? '(saved)' : ''}</label><input id="atoken" type="password" autocomplete="off" placeholder="${k.audd ? 'Leave blank to keep it' : 'Paste the token'}"></div>
+      <button class="btn" id="saveaudd">Save</button></div>
+
+    <div class="card"><h2>Backup</h2>
+      <p class="muted small" style="margin-top:0">Scores and notes live on this phone (${fmtN(scored)} track scores). Save a backup file now and then, and to move to a new phone.
+        ${lb ? 'Last backup ' + timeAgo(lb) + '.' : 'No backup yet.'}</p>
+      <div class="row" style="flex-wrap:wrap;gap:8px"><button class="btn primary" id="export">Save backup file</button>
+        <label class="btn" style="cursor:pointer">Restore backup<input id="import" type="file" accept="application/json,.json" hidden></label></div></div>
+
+    ${acct ? `<div class="card"><h2>Bring scores from the Google Sheet</h2>
+      <p class="muted small" style="margin-top:0">Only for the original sheet version. In the sheet: Album Reviews &gt; Connect phone app, then paste the code here.
+        Your scores and notes are copied onto this phone once; the sheet isn\u2019t needed after that.</p>
+      <div class="field"><textarea id="code" placeholder="Paste the connection code"></textarea></div>
+      <button class="btn" id="sheetimport">Import from sheet</button></div>` : ''}
+
     ${installed ? '' : `<div class="card"><h2>Install on your phone</h2>
-      <p class="muted small" style="margin-top:0"><b>Android (Chrome):</b> menu ⋮ &gt; <b>Add to home screen</b> &gt; Install.<br>
+      <p class="muted small" style="margin-top:0"><b>Android (Chrome):</b> menu \u22ee &gt; <b>Add to home screen</b> &gt; Install.<br>
       <b>iPhone (Safari):</b> Share button &gt; <b>Add to Home Screen</b>.</p>
       <button class="btn" id="install" hidden>Install app</button></div>`}
-    <p class="muted small" style="text-align:center">Album Reviews ${APP_VERSION} · <a href="privacy.html" style="color:inherit">Privacy</a></p>`;
+    <p class="muted small" style="text-align:center">Album Reviews ${APP_VERSION} \u00b7 <a href="privacy.html" style="color:inherit">Privacy</a></p>`;
 
-  const rl = $('#reload'); if (rl) rl.onclick = () => refresh(false);
-  const dg = $('#discogs');
-  if (dg) dg.onclick = async () => {
-    if (!navigator.onLine) { toast('You’re offline.'); return; }
-    dg.disabled = true; dg.textContent = 'Checking Discogs…';
-    try {
-      const r = await API.get('sync');
-      toast(r.message);
-      if (r.added) await refresh(true);
-    } catch (e) { toast(e.message); }
-    dg.disabled = false; dg.textContent = 'Check Discogs for new records';
-  };
   bindWelcome();
+  const rl = $('#reload'); if (rl) rl.onclick = () => loadCollection(false);
+  const saveKey = (name, input, label) => {
+    const val = ($(input).value || '').trim();
+    if (!val) { toast('Paste the token first.'); return; }
+    LS.set('keys', Object.assign(keys(), { [name]: val }));
+    S.lyrics = {};
+    toast(label + ' token saved'); render(false);
+  };
+  $('#savegenius').onclick = () => saveKey('genius', '#gtoken', 'Genius');
+  $('#saveaudd').onclick = () => saveKey('audd', '#atoken', 'AudD');
+  $('#export').onclick = () => { exportBackup(); toast('Backup saved to your downloads'); setTimeout(() => render(false), 300); };
+  $('#import').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    try { const n = await importBackup(f); toast(`Restored ${fmtN(n)} track scores`); render(false); } catch (err) { toast(err.message); }
+  };
+  const si = $('#sheetimport');
+  if (si) si.onclick = async () => {
+    si.disabled = true; si.textContent = 'Importing\u2026';
+    try { const r = await importFromSheet($('#code').value); toast(`Imported ${fmtN(r.scores)} track scores and ${fmtN(r.notes)} notes`); render(false); }
+    catch (err) { toast(err.message); si.disabled = false; si.textContent = 'Import from sheet'; }
+  };
   const ib = $('#install');
   if (ib && deferredInstall) { ib.hidden = false; ib.onclick = async () => { deferredInstall.prompt(); deferredInstall = null; ib.hidden = true; }; }
 }
@@ -970,10 +1243,8 @@ const COMPANY_ORDER = ['Recorded At', 'Mixed At', 'Mastered At', 'Lacquer Cut At
 async function loadCredits(a) {
   if (!navigator.onLine) { const el = $('#about'); if (el) el.innerHTML = '<div class="meta">About this record: available when you\u2019re online.</div>'; return; }
   try {
-    const r = await API.get('credits', { id: a.id });
-    S.credits[a.id] = r.credits;
-    IDB.set('credits', S.credits).catch(() => {});
-    if (route.album === a.row) { const el = $('#about'); if (el) el.innerHTML = aboutHtml(r.credits); }
+    const r = await getRelease(a.id, true);
+    if (route.album === a.row) { const el = $('#about'); if (el) el.innerHTML = aboutHtml(r.credits || {}); }
   } catch (e) {
     if (route.album === a.row) { const el = $('#about'); if (el) el.innerHTML = `<div class="meta">About this record: ${esc(e.message)}</div>`; }
   }
@@ -1021,6 +1292,35 @@ function geniusFrame(r) {
 }
 
 const splitArtists = s => String(s || '').split(/\s+\/\s+|,\s+|\s+&\s+|\s+(?:feat\.?|featuring|vs\.?|x)\s+/i).map(x => x.trim()).filter(Boolean);
+/** Find the song with the official Genius API (from this phone, with your token). */
+async function geniusFind(artists, title) {
+  const tok = keys().genius;
+  if (!tok) throw new Error('Add your Genius token in Settings to see lyrics.');
+  const clean = x => normTitle(String(x || '').replace(/\(.*?\)|\[.*?\]/g, ' ').replace(/\s+-\s+(?:\d{4}\s+)?(?:remaster|live|single|demo|mono|stereo|version|mix|edit).*$/i, ''));
+  const nt = clean(title), na = artists.map(x => normTitle(x).replace(/^the /, ''));
+  const near = (x, y) => x && y && (x === y || (Math.min(x.length, y.length) > 3 && (x.includes(y) || y.includes(x))));
+  const queries = artists.map(x => x + ' ' + title).concat([title]);
+  let fallback = null;
+  for (const q of queries) {
+    let res;
+    try { res = await fetch('https://api.genius.com/search?q=' + encodeURIComponent(q) + '&access_token=' + encodeURIComponent(tok)); }
+    catch (e) { throw new Error(navigator.onLine ? 'Genius didn\u2019t answer this app. Try again in a minute.' : 'You\u2019re offline.'); }
+    if (res.status === 401) throw new Error('Genius didn\u2019t accept the token. Check it in Settings.');
+    if (res.status === 429) throw new Error('Genius is busy. Try again in a minute.');
+    if (!res.ok) continue;
+    const j = await res.json();
+    const hits = ((j.response && j.response.hits) || []).filter(h => h.type === 'song' && h.result).map(h => h.result);
+    for (const h of hits) {
+      const ht = clean(h.title), ha = normTitle((h.primary_artist && h.primary_artist.name) || h.artist_names || '').replace(/^the /, '');
+      const songOk = near(ht, nt);
+      if (songOk && (!na.length || na.some(x => near(x, ha)))) return { found: true, id: h.id, url: h.url, title: h.title, artist: h.artist_names || '' };
+      if (songOk && !fallback) fallback = h;
+    }
+  }
+  if (fallback) return { found: true, maybe: true, id: fallback.id, url: fallback.url, title: fallback.title, artist: fallback.artist_names || '' };
+  return { found: false, search: 'https://genius.com/search?q=' + encodeURIComponent(((artists[0] || '') + ' ' + title).trim()) };
+}
+
 async function openLyrics(a, i) {
   const t = (S.tracks[a.id] || [])[i]; if (!t) return;
   const head = `<div class="lt" style="text-align:left;margin:0 0 2px">${esc(t.title)}</div>
@@ -1031,14 +1331,14 @@ async function openLyrics(a, i) {
   try {
     if (!navigator.onLine) throw new Error('Lyrics need an internet connection.');
     const artists = t.artist ? splitArtists(t.artist) : (isComp(a) ? [] : a.bands);
-    const r = S.lyrics[key] || await API.get('lyrics', { artists: artists.join('|'), title: t.title });
+    const r = S.lyrics[key] || await geniusFind(artists, t.title);
     S.lyrics[key] = r;
     if ($('#listen').hidden) return;
     if (!r.found) {
       listenUI(head + '<p class="muted">Genius doesn\u2019t seem to have this song.</p>' +
         foot(`<a class="btn grow" href="${esc(r.search || 'https://genius.com/search?q=' + encodeURIComponent((t.artist || a.bands[0] || '') + ' ' + t.title))}" target="_blank" rel="noopener">Search Genius</a>`));
     } else {
-      listenUI(head + geniusFrame(r) + foot(`<a class="btn grow" href="${esc(r.url)}" target="_blank" rel="noopener">Open on Genius</a>`));
+      listenUI(head + (r.maybe ? `<p class="muted small" style="margin:-4px 0 8px">Closest match on Genius: ${esc(r.artist)} \u2013 ${esc(r.title)}</p>` : '') + geniusFrame(r) + foot(`<a class="btn grow" href="${esc(r.url)}" target="_blank" rel="noopener">Open on Genius</a>`));
     }
   } catch (e) {
     if (!$('#listen').hidden) listenUI(head + `<p class="muted">${esc(e.message)}</p>` + foot());
@@ -1070,7 +1370,7 @@ function closeListen() { $('#listen').hidden = true; document.body.style.overflo
 function listenUI(html) { $('#listen').hidden = false; document.body.style.overflow = 'hidden'; $('#listenBody').innerHTML = html; }
 
 async function startListening() {
-  if (!API.conn()) { toast('Connect to your sheet first (Settings).'); return; }
+  if (!keys().audd) { toast('Add your AudD token in Settings to identify songs.'); go({ tab: 'settings' }); return; }
   if (!navigator.onLine) { toast('Song recognition needs an internet connection.'); return; }
   if (!navigator.mediaDevices || !window.MediaRecorder) { listenUI(resultCard('error', 'This browser can\u2019t record audio. Try Chrome on Android or Safari on iPhone.')); return; }
   stopListening(true);
@@ -1111,8 +1411,7 @@ async function identify(blob) {
   if (!blob.size) { listenUI(resultCard('error', 'Nothing was recorded. Try again.')); return; }
   listenUI(`<div class="spinner" style="margin-top:10px"></div><div class="lt" style="text-align:center">Identifying\u2026</div>`);
   try {
-    const b64 = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(blob); });
-    const r = await API.post('identify', { audio: b64, mime: blob.type });
+    const r = await auddIdentify(blob);
     if (L.cancelled) return;
     if (!r.found) { listenUI(resultCard('none')); return; }
     listenUI(resultHtml(r, findInCollection(r)));
@@ -1120,6 +1419,22 @@ async function identify(blob) {
   } catch (e) {
     if (!L.cancelled) listenUI(resultCard('error', e.message));
   }
+}
+
+async function auddIdentify(blob) {
+  const mime = String(blob.type || 'audio/webm').split(';')[0];
+  const ext = /mp4|aac|m4a/.test(mime) ? 'm4a' : /ogg/.test(mime) ? 'ogg' : 'webm';
+  const fd = new FormData();
+  fd.append('api_token', keys().audd); fd.append('return', 'spotify'); fd.append('file', blob, 'clip.' + ext);
+  let res;
+  try { res = await fetch('https://api.audd.io/', { method: 'POST', body: fd }); }
+  catch (e) { throw new Error(navigator.onLine ? 'Couldn\u2019t reach the recognition service. Try again.' : 'You\u2019re offline.'); }
+  let j;
+  try { j = await res.json(); } catch (e) { throw new Error('The recognition service didn\u2019t answer. Try again.'); }
+  if (j.status !== 'success') throw new Error('Recognition service: ' + ((j.error && j.error.error_message) || 'unknown error'));
+  if (!j.result) return { found: false };
+  const r = j.result, imgs = (r.spotify && r.spotify.album && r.spotify.album.images) || [];
+  return { found: true, artist: r.artist || '', title: r.title || '', album: r.album || '', year: String(r.release_date || '').slice(0, 4), art: imgs.length ? imgs[0].url : '' };
 }
 
 function findInCollection(r) {
@@ -1329,19 +1644,17 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
 /* ================================================================ start */
 
 (async function start() {
-  // connection code in the link (#connect=CODE) - handy when it's emailed
-  const m = location.hash.match(/connect=([\w-]+)/);
-  if (m) { try { LS.set('conn', parseCode(m[1])); } catch (e) {} history.replaceState(null, '', location.pathname); }
-
   if (history.state && history.state.tab) route = history.state;   // reopened on the same screen
   history.replaceState(route, '');
   status();
   render();
-  if (!API.conn()) return;
-  try { S.credits = (await IDB.get('credits')) || {}; } catch (e) {}
+  if (!account()) return;
   try {
-    const snap = await IDB.get('snapshot');
-    if (snap && snap.albums) { load(snap); render(); }
+    const [col, scores, notes, rel] = await Promise.all([IDB.get('collection'), IDB.get('scores'), IDB.get('notes'), IDB.all('rel')]);
+    S.scores = scores || {}; S.notes = notes || {}; S.rel = rel || {};
+    if (col && col.albums && col.username === account().username) { S.albums = col.albums; S.at = col.at || 0; }
+    rebuild(); render();
   } catch (e) {}
-  if (navigator.onLine) refresh(true);
+  if (!S.albums.length || Date.now() - S.at > 6 * 3600 * 1000) loadCollection(true);
+  else prefetch();
 })();

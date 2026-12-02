@@ -14,46 +14,38 @@
 <body>
 <main>
 <h1>Album Reviews - Privacy Policy</h1>
-<p>Last updated: December 1, 2026 (lyrics from Genius, record credits)</p>
+<p>Last updated: December 1, 2026</p>
 
-<p>Album Reviews lets you score the records in your collection track by track. It is a personal tool: the
-app has no accounts, no servers of its own, no advertising and no analytics.</p>
+<p>Album Reviews lets you score the records in your Discogs collection track by track. It has no accounts of its own,
+no servers of its own, no advertising and no analytics.</p>
 
 <h2>What the app stores and where</h2>
 <ul>
-  <li><b>Your Google Sheet.</b> Your record list, track lists and scores live in a Google Sheet that you own,
-    in your own Google account. The app reads and writes it through a Google Apps Script web app that you deploy
-    yourself. Google's privacy policy applies to that data.</li>
-  <li><b>On your phone.</b> The app keeps a copy of your collection, your scores waiting to be synced, and your
-    connection code in the browser storage on your device, so it works offline. Uninstalling the app or clearing
-    its storage removes this copy.</li>
+  <li><b>On your phone only.</b> Your Discogs personal access token, your Genius and AudD tokens (if you add them),
+    your scores, your notes and a copy of your collection and track lists are kept in this app's storage on your
+    device. Nothing is uploaded anywhere by the app. Uninstalling the app or clearing its storage deletes them, so
+    use <b>Settings &gt; Save backup file</b> to keep a copy.</li>
 </ul>
 
-<h2>Other services</h2>
+<h2>Services the app talks to, directly from your phone</h2>
 <ul>
-  <li><b>Discogs.</b> Your sheet's script asks Discogs for track lists, cover art and new additions to your
-    collection, using the username and optional token you enter in the sheet. Cover images are loaded on your phone
-    directly from Discogs's image servers. Discogs's privacy policy applies to those requests.</li>
-  <li><b>Song recognition (AudD).</b> Only when you tap the microphone button, the app records about 8 seconds of
-    audio and sends it through your own sheet's script to AudD (audd.io) to identify the song. The clip is not saved by
-    the app or the sheet. AudD's privacy policy applies to that request. The microphone is never used at any other time.</li>
-  <li><b>Lyrics (Genius).</b> When you tap a track's lyrics button, your sheet's script asks Genius which song it is
-    (using your own Genius token), and the app shows that song using Genius's own lyrics widget, loaded from genius.com.
-    Genius's privacy policy applies to that widget.</li>
-  <li><b>Record credits.</b> Musicians, studios and other credits are requested from Discogs by your sheet's script and
-    kept on your phone so they work offline.</li>
-  <li><b>Hosting.</b> The app's own files are served by the website host it is published on (for example
-    GitHub Pages), which may keep standard web server logs.</li>
+  <li><b>Discogs</b> (api.discogs.com), with your own token, to read your collection, track lists, credits and cover
+    art. The app only reads from Discogs; it never changes your collection.</li>
+  <li><b>Genius</b> (api.genius.com and genius.com), with your own token, only when you tap a track's lyrics button:
+    to find the song and show Genius's official lyrics embed.</li>
+  <li><b>AudD</b> (api.audd.io), with your own token, only when you tap the microphone: an ~8-second clip is sent to
+    identify the song. The app doesn't keep the clip. The microphone is never used at any other time.</li>
+  <li><b>Hosting.</b> The app's own files are served by GitHub Pages, which may keep standard web server logs.</li>
 </ul>
+<p>Each of these services' own privacy policies apply to those requests.</p>
 
 <h2>What we do not do</h2>
-<p>The app does not collect personal information, does not share or sell data, and does not track you. The
-developer cannot see your sheet, scores or connection code.</p>
+<p>The app does not collect personal information, does not share or sell data, and does not track you. The developer
+cannot see your tokens, collection, scores or notes.</p>
 
 <h2>Your choices</h2>
-<p>You can disconnect the app at any time by pasting a different connection code, clearing the app's storage,
-or deleting the web app deployment from your sheet's Apps Script project. Deleting your Google Sheet deletes your
-scores.</p>
+<p>You can sign in with a different Discogs token at any time, revoke the token on discogs.com, or clear the app's
+storage to remove everything from your phone.</p>
 
 <h2>Children</h2>
 <p>The app is not directed at children under 13.</p>

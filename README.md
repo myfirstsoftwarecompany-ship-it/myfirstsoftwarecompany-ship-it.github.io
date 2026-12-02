@@ -5,5 +5,5 @@ percentages, offline use, Discogs sync and song recognition.
 
 Live app: https://myfirstsoftwarecompany-ship-it.github.io
 
-The app stores nothing here. Scores live in the owner's Google Sheet, which the app reaches through that sheet's
-Apps Script web app using a private connection code. See `privacy.html`.
+Connect with your own Discogs personal access token. Scores and notes are saved on your phone (with backup
+export/import); the app talks to Discogs, Genius and AudD directly with each person's own tokens. See `privacy.html`.
