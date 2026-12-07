@@ -1,6 +1,6 @@
 /* Album Reviews service worker: keeps the app itself available offline.
    Your data is stored separately by the app, and the Google Sheet is never cached here. */
-const VERSION = 'ar-8.3.0';
+const VERSION = 'ar-8.4.0';
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'privacy.html', 'lyrics.html',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png', 'icons/favicon-32.png', 'icons/apple-touch-icon.png'];
 

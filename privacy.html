@@ -23,14 +23,15 @@ no servers of its own, no advertising and no analytics.</p>
 <ul>
   <li><b>On your phone only.</b> Your Discogs personal access token, your Genius and AudD tokens (if you add them),
     your scores, your notes and a copy of your collection and track lists are kept in this app's storage on your
-    device. Nothing is uploaded anywhere by the app. Uninstalling the app or clearing its storage deletes them, so
+    device. Apart from the optional "Album Reviews" field on your own Discogs account (below), nothing is uploaded anywhere. Uninstalling the app or clearing its storage deletes them, so
     use <b>Settings &gt; Save backup file</b> to keep a copy.</li>
 </ul>
 
 <h2>Services the app talks to, directly from your phone</h2>
 <ul>
   <li><b>Discogs</b> (api.discogs.com), with your own token, to read your collection, track lists, credits and cover
-    art. The app only reads from Discogs; it never changes your collection.</li>
+    art. If you add a custom collection field named "Album Reviews" on Discogs, the app also writes your scores and notes
+    for each record into that one field, so they're kept with your Discogs account. It never changes anything else.</li>
   <li><b>Genius</b> (api.genius.com and genius.com), with your own token, only when you tap a track's lyrics button:
     to find the song and show Genius's official lyrics embed.</li>
   <li><b>AudD</b> (api.audd.io), with your own token, only when you tap the microphone: an ~8-second clip is sent to
