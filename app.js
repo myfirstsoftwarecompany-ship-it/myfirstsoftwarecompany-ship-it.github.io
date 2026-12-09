@@ -1,7 +1,7 @@
 /* Album Reviews - phone app. Talks to the Google Sheet through its Apps Script web app. */
 'use strict';
 
-const APP_VERSION = '8.5.0';
+const APP_VERSION = '8.5.1';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sortKey = s => s.toLowerCase().replace(/^the\s+/, '');
@@ -2137,13 +2137,17 @@ let deferredInstall = null;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; if (route.tab === 'settings') render(); });
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-  navigator.serviceWorker.register('sw.js').then(reg => {
-    reg.addEventListener('updatefound', () => {
-      const w = reg.installing;
-      w && w.addEventListener('statechange', () => {
-        if (w.state === 'installed' && navigator.serviceWorker.controller) toast('A new version is ready', { label: 'Update', run: () => location.reload() });
-      });
-    });
+  const openedAt = Date.now(); let reloading = false;
+  // A new version takes over on its own: reload straight away if the app was only just opened, otherwise offer it.
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloading) return;
+    const fresh = Date.now() - openedAt < 15000 || document.visibilityState === 'hidden';
+    if (fresh) { reloading = true; Store.flush().finally(() => location.reload()); }
+    else toast('A new version is ready', { label: 'Update', run: () => { reloading = true; Store.flush().finally(() => location.reload()); } });
+  });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+    reg.update().catch(() => {});                                            // look for a new version every time the app opens
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
   }).catch(() => {});
 }
 
