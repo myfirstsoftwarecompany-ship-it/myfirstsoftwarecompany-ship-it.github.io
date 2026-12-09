@@ -1,7 +1,7 @@
 /* Album Reviews - phone app. Talks to the Google Sheet through its Apps Script web app. */
 'use strict';
 
-const APP_VERSION = '8.4.0';
+const APP_VERSION = '8.5.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sortKey = s => s.toLowerCase().replace(/^the\s+/, '');
@@ -818,11 +818,20 @@ function welcome() {
       <li>Tap <b>Generate new token</b> and copy it.</li>
       <li>Paste it here.</li>
     </ol>
-    <div class="field" style="margin-top:14px"><label>Discogs personal access token</label><input id="dtoken" type="password" autocomplete="off" placeholder="Paste your token"></div>
-    <button class="btn primary" id="connect" style="width:100%">Connect Discogs</button>
+    ${canRemember() ? '<button class="btn primary" id="usesaved" style="width:100%;margin-top:14px">Use my saved Discogs sign-in</button><p class="muted small" style="text-align:center;margin:10px 0 0">or paste a token</p>' : ''}
+    <form id="dform" onsubmit="return false">
+    <input type="text" name="username" autocomplete="username" id="duser" hidden>
+    <div class="field" style="margin-top:14px"><label>Discogs personal access token</label><input id="dtoken" name="password" type="password" autocomplete="current-password" placeholder="Paste your token"></div>
+    <button class="btn ${canRemember() ? '' : 'primary'}" id="connect" style="width:100%">Connect Discogs</button></form>
   </div>`;
 }
 function bindWelcome() {
+  const us = $('#usesaved');
+  if (us) us.onclick = async () => {
+    const back = await recallSignIn('optional');
+    if (!back) { toast('No saved sign-in on this phone yet. Paste your token below.'); return; }
+    $('#dtoken').value = back.token; $('#connect').click();
+  };
   const btn = $('#connect'); if (!btn) return;
   btn.onclick = async () => {
     const token = ($('#dtoken').value || '').trim();
@@ -836,6 +845,8 @@ function bindWelcome() {
       const sameAsBefore = S.user === me.username;
       LS.set('account', acct);
       await IDB.set('account', acct);                          // second copy, in case the browser clears the first
+      const du = $('#duser'); if (du) du.value = me.username;
+      rememberSignIn(acct);                                    // third copy, in the phone's password manager
       if (!sameAsBefore) {                                     // load this person's own saved scores (nothing is deleted)
         S.albums = []; S.all = []; S.tracks = {};
         await useAccount(me.username);
@@ -877,7 +888,10 @@ function renderHome(v) {
   if (!S.nextPick || !S.byRow.get(S.nextPick) || S.byRow.get(S.nextPick).rated > 0 || !inFolder(S.byRow.get(S.nextPick))) pickNext();
   const nx = S.byRow.get(S.nextPick);
 
-  v.innerHTML = `
+  const needKeep = canRemember() && !remembered(), needCloud = S.user && !cloudInfo().fieldId;
+  const safety = (needKeep || needCloud) ? `<div class="card" id="safety" style="border-color:#ffb74d;cursor:pointer"><b>Protect your scores</b>
+      <p class="small muted" style="margin:6px 0 0">${needKeep ? 'Your phone may sign you out after a few days unused. ' : ''}${needCloud ? 'Scores aren\u2019t backed up to Discogs yet. ' : ''}Tap to fix in Settings.</p></div>` : '';
+  v.innerHTML = safety + `
     <div class="card">
       <div class="hero">${ring(progress, 'xl', pct(progress))}
         <div class="grow"><div class="big">${fmtN(full.length)} <span class="muted" style="font-size:16px;font-weight:600">of ${fmtN(total)}</span></div>
@@ -909,6 +923,7 @@ function renderHome(v) {
       <span class="grow"><span class="ellip" style="display:block">${esc(b[0])}</span><span class="muted small">${b[2]} album${b[2] === 1 ? '' : 's'} reviewed</span></span>${pill(b[1])}</button>`).join('')}</div>` : ''}
     <p class="muted small" style="text-align:center">${S.at ? 'Collection loaded from Discogs ' + timeAgo(S.at) : ''}</p>`;
 
+  const sf = $('#safety'); if (sf) sf.onclick = () => go({ tab: 'settings' });
   const sh = $('#shuffle'); if (sh) sh.onclick = () => { pickNext(); buzz(); renderHome(v); };
 }
 const TASTE = {
@@ -1197,6 +1212,17 @@ function hiddenCard() {
       : '<p class="muted small" style="margin-bottom:0">Nothing hidden.</p>'}</div>`;
 }
 
+function keepCard(installed) {
+  const ok = remembered();
+  return `<div class="card"><h2>Stay signed in</h2>
+    ${canRemember() ? `<div class="kv"><span>Sign-in saved to your phone</span><span style="color:${ok ? 'var(--good,#8bc34a)' : '#ef9a9a'}">${ok ? 'Yes' : 'Not yet'}</span></div>
+      <p class="muted small">If your phone clears the app\u2019s data after a few days unused, the app signs you back in from your phone\u2019s password manager and brings your scores back from Discogs.</p>
+      ${ok ? '' : '<button class="btn primary" id="keepsignin">Keep me signed in</button>'}`
+    : `<p class="muted small" style="margin-top:0">This browser can\u2019t keep the sign-in outside the app. When your phone offers to save the password, tap <b>Save</b>, so the token fills itself in next time.</p>`}
+    ${installed ? '' : '<p class="small" style="color:#ffcc80;margin-bottom:0">You\u2019re using the app in a browser tab. Browsers clear tabs\u2019 data much sooner. Install it to your Home Screen (browser menu \u2192 <b>Install app</b> / <b>Add to Home Screen</b>) and open it from there.</p>'}
+  </div>`;
+}
+
 function renderSettings(v) {
   $('#title').textContent = 'Settings';
   const acct = account(), k = keys();
@@ -1214,9 +1240,11 @@ function renderSettings(v) {
         <div class="row" style="flex-wrap:wrap;gap:8px"><button class="btn primary" id="reload">Reload collection</button></div>`
       : '<p class="muted">Not connected yet.</p>'}
       <div class="field" style="margin-top:14px"><label>${acct ? 'Switch account or change token' : 'Discogs personal access token'}</label>
-        <input id="dtoken" type="password" autocomplete="off" placeholder="Token from discogs.com/settings/developers"></div>
+        <input id="dtoken" name="password" type="password" autocomplete="current-password" placeholder="Token from discogs.com/settings/developers"></div>
       <button class="btn" id="connect">${acct ? 'Use this token' : 'Connect Discogs'}</button>
       ${acct ? '<p class="muted small" style="margin-bottom:0">Each Discogs account keeps its own scores on this phone. Switching accounts never deletes anything.</p>' : ''}</div>
+
+    ${acct ? keepCard(installed) : ''}
 
     ${acct ? cloudCard() : ''}
 
@@ -1275,6 +1303,7 @@ function renderSettings(v) {
   };
   document.querySelectorAll('[data-unhide]').forEach(b => b.onclick = () => { setHidden([Number(b.dataset.unhide)], false); render(false); toast('Back in your list'); });
   const rl = $('#reload'); if (rl) rl.onclick = () => loadCollection(false);
+  const ks = $('#keepsignin'); if (ks) ks.onclick = async () => { const ok = await rememberSignIn(account()); toast(ok ? 'Saved. You\u2019ll stay signed in.' : 'Your phone didn\u2019t save it. Try again and tap Save.'); render(); };
   const saveKey = (name, input, label) => {
     const val = ($(input).value || '').trim();
     if (!val) { toast('Paste the token first.'); return; }
@@ -2120,6 +2149,27 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
 
 /* ================================================================ start */
 
+/* The browser can wipe a web app's storage after days unused. The phone's password manager (Google Password
+   Manager on Android) is kept separately, so the Discogs sign-in is also saved there and read back silently. */
+const canRemember = () => !!(window.PasswordCredential && navigator.credentials);
+const remembered = () => { const a = account(); return !!a && LS.get('signinSaved', '') === a.username; };
+async function rememberSignIn(acct) {
+  if (!canRemember() || !acct) return false;
+  try {
+    await navigator.credentials.store(new PasswordCredential({ id: acct.username, password: acct.token, name: 'Discogs \u2013 ' + acct.username }));
+    LS.set('signinSaved', acct.username); return true;
+  } catch (e) { return false; }
+}
+async function recallSignIn(mediation) {
+  if (!canRemember()) return null;
+  try {
+    const c = await navigator.credentials.get({ password: true, mediation });
+    if (c && c.password && c.id) { LS.set('signinSaved', c.id); return { token: c.password, username: c.id }; }
+  } catch (e) {}
+  return null;
+}
+async function adoptAccount(acct) { LS.set('account', acct); try { await IDB.set('account', acct); } catch (e) {} }
+
 /** Ask the phone not to clear this app's storage when space runs low. */
 async function protectStorage() {
   try { if (navigator.storage && navigator.storage.persist) S.persisted = await navigator.storage.persist(); } catch (e) {}
@@ -2132,6 +2182,10 @@ async function protectStorage() {
   let acct = account();
   if (!acct) {                                                     // the browser lost one copy of the sign-in: use the other
     try { const saved = await IDB.get('account'); if (saved && saved.token) { LS.set('account', saved); acct = saved; } } catch (e) {}
+    if (!acct) {                                                   // both copies gone: ask the phone's password manager
+      const back = await recallSignIn('silent');
+      if (back) { await adoptAccount(back); acct = back; setTimeout(() => toast('Signed back in as ' + back.username + '. Bringing your scores back from Discogs\u2026'), 600); }
+    }
   } else {
     IDB.set('account', acct).catch(() => {});
   }
